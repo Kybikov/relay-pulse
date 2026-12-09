@@ -47,6 +47,9 @@ func TestStoreSaveSearchAndAggregate(t *testing.T) {
 	if res.Total != 1 || len(res.Providers) != 1 || res.Providers[0].Domain != "fableaiapi.com" {
 		t.Fatalf("unexpected search result: %+v", res)
 	}
+	if len(res.Providers[0].ModelScores) != 1 || res.Providers[0].ModelScores[0].Model != "claude-sonnet-5-5" {
+		t.Fatalf("expected per-model score summary, got %+v", res.Providers[0].ModelScores)
+	}
 
 	trusted := st.Search("", "TRUSTED", "score_desc")
 	if trusted.Total != 1 || trusted.Reports[0].ID != "r2" {

@@ -132,6 +132,7 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 			hay := strings.ToLower(strings.Join([]string{
 				r.Domain, r.BaseURL, r.Model, r.Summary, string(r.Verdict),
 				strings.Join(r.RedFlags, " "),
+				strings.Join(r.AvailableModels, " "),
 			}, " "))
 			if !strings.Contains(hay, q) {
 				continue
@@ -145,6 +146,8 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 	scoreSums := map[string]int{}
 	seenModels := map[string]map[string]bool{}
 	seenFlags := map[string]map[string]bool{}
+	perModel := map[string]map[string]*audit.ModelScoreSummary{}
+	perModelSums := map[string]map[string]int{}
 
 	for _, r := range matched {
 		key := strings.ToLower(r.Domain)
@@ -154,22 +157,50 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 		ps, exists := byDomain[key]
 		if !exists {
 			ps = &audit.ProviderSummary{
-				Domain:          r.Domain,
-				BaseURL:         r.BaseURL,
-				LatestReportID:  r.ID,
-				LatestModel:     r.Model,
-				LatestVerdict:   r.Verdict,
-				LatestScore:     r.TrustScore,
-				DomainAgeDays:   r.DomainAgeDays,
-				MaxTokenSurplus: r.TokenSurplusMax,
-				LastCheckedAt:   r.CreatedAt,
+				Domain:               r.Domain,
+				BaseURL:              r.BaseURL,
+				LatestReportID:       r.ID,
+				LatestModel:          r.Model,
+				LatestVerdict:        r.Verdict,
+				LatestScore:          r.TrustScore,
+				DomainAgeDays:        r.DomainAgeDays,
+				MaxTokenSurplus:      r.TokenSurplusMax,
+				ProtocolSupport:      r.ProtocolSupport,
+				AvailableModels:      r.AvailableModels,
+				AvailableModelsCount: maxInt(r.AvailableModelsCount, len(r.AvailableModels)),
+				LastCheckedAt:        r.CreatedAt,
+			}
+			if r.Format == "anthropic" {
+				ps.ProtocolSupport.Anthropic = true
+			} else if r.Format == "openai" {
+				ps.ProtocolSupport.OpenAI = true
+			} else if r.Format == "gemini" {
+				ps.ProtocolSupport.Gemini = true
 			}
 			byDomain[key] = ps
 			seenModels[key] = map[string]bool{}
 			seenFlags[key] = map[string]bool{}
+			perModel[key] = map[string]*audit.ModelScoreSummary{}
+			perModelSums[key] = map[string]int{}
 		}
 		ps.CheckCount++
 		scoreSums[key] += r.TrustScore
+		if r.ProtocolSupport.Anthropic || r.Format == "anthropic" {
+			ps.ProtocolSupport.Anthropic = true
+		}
+		if r.ProtocolSupport.OpenAI || r.Format == "openai" {
+			ps.ProtocolSupport.OpenAI = true
+		}
+		if r.ProtocolSupport.Responses {
+			ps.ProtocolSupport.Responses = true
+		}
+		if r.ProtocolSupport.Gemini || r.Format == "gemini" {
+			ps.ProtocolSupport.Gemini = true
+		}
+		if len(r.AvailableModels) > len(ps.AvailableModels) {
+			ps.AvailableModels = r.AvailableModels
+			ps.AvailableModelsCount = maxInt(r.AvailableModelsCount, len(r.AvailableModels))
+		}
 		if r.CreatedAt.After(ps.LastCheckedAt) {
 			ps.LastCheckedAt = r.CreatedAt
 			ps.LatestReportID = r.ID
@@ -184,9 +215,38 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 		if r.DomainAgeDays != nil && ps.DomainAgeDays == nil {
 			ps.DomainAgeDays = r.DomainAgeDays
 		}
-		if r.Model != "" && !seenModels[key][r.Model] {
-			seenModels[key][r.Model] = true
-			ps.ModelsTested = append(ps.ModelsTested, r.Model)
+		if r.Model != "" {
+			if !seenModels[key][r.Model] {
+				seenModels[key][r.Model] = true
+				ps.ModelsTested = append(ps.ModelsTested, r.Model)
+			}
+			ms, ok := perModel[key][r.Model]
+			if !ok {
+				ms = &audit.ModelScoreSummary{
+					Model:             r.Model,
+					LatestReportID:    r.ID,
+					LatestScore:       r.TrustScore,
+					LatestVerdict:     r.Verdict,
+					MaxTokenSurplus:   r.TokenSurplusMax,
+					MedianLatencyMs:   r.MedianLatencyMs,
+					InconclusiveCount: r.InconclusiveCount,
+					LastCheckedAt:     r.CreatedAt,
+				}
+				perModel[key][r.Model] = ms
+			}
+			ms.CheckCount++
+			perModelSums[key][r.Model] += r.TrustScore
+			if r.TokenSurplusMax > ms.MaxTokenSurplus {
+				ms.MaxTokenSurplus = r.TokenSurplusMax
+			}
+			if r.CreatedAt.After(ms.LastCheckedAt) {
+				ms.LastCheckedAt = r.CreatedAt
+				ms.LatestReportID = r.ID
+				ms.LatestScore = r.TrustScore
+				ms.LatestVerdict = r.Verdict
+				ms.MedianLatencyMs = r.MedianLatencyMs
+				ms.InconclusiveCount = r.InconclusiveCount
+			}
 		}
 		for _, fl := range r.RedFlags {
 			if !seenFlags[key][fl] && len(ps.TopRedFlags) < 4 {
@@ -199,6 +259,15 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 	providers := make([]audit.ProviderSummary, 0, len(byDomain))
 	for k, ps := range byDomain {
 		ps.AvgTrustScore = scoreSums[k] / ps.CheckCount
+		msList := make([]audit.ModelScoreSummary, 0, len(perModel[k]))
+		for mName, ms := range perModel[k] {
+			ms.AvgScore = perModelSums[k][mName] / ms.CheckCount
+			msList = append(msList, *ms)
+		}
+		sort.Slice(msList, func(i, j int) bool {
+			return msList[i].LastCheckedAt.After(msList[j].LastCheckedAt)
+		})
+		ps.ModelScores = msList
 		providers = append(providers, *ps)
 	}
 
@@ -219,4 +288,11 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 		Reports:   matched,
 		Total:     len(matched),
 	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

@@ -28,10 +28,95 @@ func FetchModels(ctx context.Context, rawURL, apiKey, format string) ([]string, 
 	if err != nil {
 		return nil, "", err
 	}
-	if status >= 400 {
+	if status >= 400 && len(models) == 0 {
 		return nil, "", fmt.Errorf("GET /v1/models returned HTTP %d", status)
 	}
 	return models, c.rootURL, nil
+}
+
+// RunBatch runs sequential model audits across selected models and streams per-model progress.
+func RunBatch(ctx context.Context, req AuditRequest, onProgress ProgressFunc) ([]AuditReport, error) {
+	c, err := newRelayClient(req.BaseURL, req.APIKey, req.Format)
+	if err != nil {
+		return nil, err
+	}
+	models := make([]string, 0, len(req.Models))
+	seen := map[string]bool{}
+	for _, m := range req.Models {
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] {
+			seen[m] = true
+			models = append(models, m)
+		}
+	}
+	if len(models) == 0 {
+		if m := strings.TrimSpace(req.Model); m != "" {
+			models = []string{m}
+		} else {
+			discovered, _, _, _ := c.fetchModels(ctx)
+			if len(discovered) > 0 {
+				models = append(models, pickModelByHint(discovered, []string{"sonnet", "gpt", "gemini", "grok"}, discovered[0]))
+			} else {
+				models = []string{"claude-sonnet-5-5"}
+			}
+		}
+	}
+	if len(models) > 12 {
+		models = models[:12]
+	}
+
+	reports := make([]AuditReport, 0, len(models))
+	for idx, m := range models {
+		if ctx.Err() != nil {
+			return reports, ctx.Err()
+		}
+		if onProgress != nil {
+			onProgress(ProgressEvent{
+				Type:       "model_start",
+				Model:      m,
+				BatchIndex: idx + 1,
+				BatchTotal: len(models),
+				Message:    fmt.Sprintf("Модель %d/%d: %s", idx+1, len(models), m),
+			})
+		}
+		subReq := req
+		subReq.Model = m
+		subReq.Models = nil
+		rep, err := Run(ctx, subReq, func(ev ProgressEvent) {
+			if ev.Type == "done" || onProgress == nil {
+				return
+			}
+			ev.Model = m
+			ev.BatchIndex = idx + 1
+			ev.BatchTotal = len(models)
+			onProgress(ev)
+		})
+		if err != nil {
+			if onProgress != nil {
+				onProgress(ProgressEvent{
+					Type:       "error",
+					Model:      m,
+					BatchIndex: idx + 1,
+					BatchTotal: len(models),
+					Error:      err.Error(),
+					Message:    err.Error(),
+				})
+			}
+			continue
+		}
+		reports = append(reports, *rep)
+		if onProgress != nil {
+			onProgress(ProgressEvent{
+				Type:       "model_done",
+				Model:      m,
+				BatchIndex: idx + 1,
+				BatchTotal: len(models),
+				Report:     rep,
+				Message:    fmt.Sprintf("%s: %d/100 (%s)", m, rep.TrustScore, rep.Verdict),
+			})
+		}
+	}
+	return reports, nil
 }
 
 // Run executes the full automated provider audit and returns a sanitized AuditReport.
@@ -48,9 +133,9 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 	}
 
 	model := strings.TrimSpace(req.Model)
-	totalSteps := 9
+	totalSteps := 11
 	if mode == "deep" {
-		totalSteps = 10
+		totalSteps = 12
 	}
 
 	emit := func(ev ProgressEvent) {
@@ -59,27 +144,19 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 		}
 	}
 
-	emit(ProgressEvent{Type: "start", Step: 0, Total: totalSteps, Message: fmt.Sprintf("Starting %s audit for %s", mode, c.domain)})
+	emit(ProgressEvent{Type: "start", Step: 0, Total: totalSteps, Model: model, Message: fmt.Sprintf("Старт (%s) · %s", mode, c.domain)})
 
 	// Discover models first if model was omitted or to collect available models
 	models, modelStatus, modelHeaders, modelErr := c.fetchModels(ctx)
 	if model == "" {
 		if len(models) > 0 {
-			for _, m := range models {
-				if strings.Contains(m, "sonnet") {
-					model = m
-					break
-				}
-			}
-			if model == "" {
-				model = models[0]
-			}
+			model = pickModelByHint(models, []string{"sonnet", "gpt-5", "gpt-4", "gemini", "grok"}, models[0])
 		} else {
 			model = "claude-sonnet-5-5"
 		}
 	}
 
-	// Auto-detect API format (Anthropic vs OpenAI)
+	// Auto-detect API format (Anthropic vs OpenAI/Grok/Gemini-compat)
 	if c.format == "auto" {
 		c.format = detectFormat(ctx, c, model)
 	}
@@ -98,7 +175,8 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 			Type:    "check",
 			Step:    step,
 			Total:   totalSteps,
-			Message: fmt.Sprintf("[%d/%d] %s: %s", step, totalSteps, res.Name, res.Status),
+			Model:   model,
+			Message: fmt.Sprintf("[%d/%d] %s · %s", step, totalSteps, res.Name, res.Status),
 			Check:   &res,
 		})
 	}
@@ -109,82 +187,95 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 	domainCreatedAt = createdStr
 	record(1, r1)
 
-	// 2. Infra, TLS, Headers & CORS
-	r2 := probeInfraHeaders(ctx, c, models, modelStatus, modelHeaders, modelErr)
+	// 2. Protocol Compatibility Matrix
+	r2, protoSupport, tok2 := probeProtocolMatrix(ctx, c, model, models)
+	tokensUsed += tok2
 	record(2, r2)
 
-	// 3. Token Inflation vs count_tokens
-	r3, surplus, tok3 := probeTokenInflation(ctx, c, model)
-	tokenSurplusMax = surplus
-	tokensUsed += tok3
+	// 3. Infra, TLS, Headers & CORS
+	r3 := probeInfraHeaders(ctx, c, models, modelStatus, modelHeaders, modelErr)
 	record(3, r3)
 
-	// 4. Prompt Cache Honesty
-	r4, tok4 := probePromptCache(ctx, c, model)
+	// 4. Token Inflation vs count_tokens / baseline
+	r4, surplus, tok4 := probeTokenInflation(ctx, c, model)
+	tokenSurplusMax = surplus
 	tokensUsed += tok4
 	record(4, r4)
 
-	// 5. SSE Stream Integrity
-	r5, tok5 := probeSSEStream(ctx, c, model)
+	// 5. Prompt Cache Honesty
+	r5, tok5 := probePromptCache(ctx, c, model)
 	tokensUsed += tok5
 	record(5, r5)
 
-	// 6. Thinking & Cryptographic Signature Verification
-	r6, tok6 := probeThinkingSignature(ctx, c, model)
+	// 6. SSE Stream Integrity & Buffering Detection
+	r6, tok6 := probeSSEStream(ctx, c, model)
 	tokensUsed += tok6
 	record(6, r6)
 
-	// 7. Behavioral: Temperature Boundary & System Override (Cat Test)
-	r7, tok7 := probeBehavioral(ctx, c, model)
+	// 7. Thinking / Reasoning & Cryptographic Signature Replay
+	r7, tok7 := probeThinkingSignature(ctx, c, model)
 	tokensUsed += tok7
 	record(7, r7)
 
-	// 8. Latency Variance & Speed Profile
-	r8, medMs, cv, tok8 := probeLatency(ctx, c, model)
-	medianLatencyMs = medMs
-	latencyCV = cv
+	// 8. Tool Calling & JSON Schema
+	r8, tok8 := probeToolAndJSON(ctx, c, model)
 	tokensUsed += tok8
 	record(8, r8)
 
-	// 9. Security: Error Leakage & Package Integrity
-	r9, tok9 := probeSecurity(ctx, c, model)
+	// 9. Behavioral: Temperature Boundary & System Override (Cat Test)
+	r9, tok9 := probeBehavioral(ctx, c, model)
 	tokensUsed += tok9
 	record(9, r9)
 
-	// 10. Deep Mode: Long-Context Needle Recall
+	// 10. Latency Variance & Speed Profile
+	r10, medMs, cv, tok10 := probeLatency(ctx, c, model)
+	medianLatencyMs = medMs
+	latencyCV = cv
+	tokensUsed += tok10
+	record(10, r10)
+
+	// 11. Security: Error Leakage & Package Integrity
+	r11, tok11 := probeSecurity(ctx, c, model)
+	tokensUsed += tok11
+	record(11, r11)
+
+	// 12. Deep Mode: Long-Context Needle Recall
 	if mode == "deep" {
-		r10, tok10 := probeContextDepth(ctx, c, model)
-		tokensUsed += tok10
-		record(10, r10)
+		r12, tok12 := probeContextDepth(ctx, c, model)
+		tokensUsed += tok12
+		record(12, r12)
 	}
 
-	catScores, trustScore, verdict, redFlags, summary := computeScoring(checks, tokenSurplusMax, domainAgeDays)
+	catScores, trustScore, verdict, inconclusiveCount, redFlags, summary := computeScoring(checks, tokenSurplusMax, domainAgeDays)
 
 	report := &AuditReport{
-		ID:                  newID(),
-		Domain:              c.domain,
-		BaseURL:             c.rootURL,
-		Format:              c.format,
-		Model:               model,
-		Mode:                mode,
-		TrustScore:          trustScore,
-		Verdict:             verdict,
-		Summary:             summary,
-		CategoryScores:      catScores,
-		Checks:              checks,
-		AvailableModels:     models,
-		DomainAgeDays:       domainAgeDays,
-		DomainCreatedAt:     domainCreatedAt,
-		TokenSurplusMax:     tokenSurplusMax,
-		MedianLatencyMs:     medianLatencyMs,
-		LatencyCV:           latencyCV,
-		RedFlags:            redFlags,
-		EstimatedTokensUsed: tokensUsed,
-		CreatedAt:           time.Now().UTC(),
-		DurationMs:          time.Since(started).Milliseconds(),
+		ID:                   newID(),
+		Domain:               c.domain,
+		BaseURL:              c.rootURL,
+		Format:               c.format,
+		Model:                model,
+		Mode:                 mode,
+		TrustScore:           trustScore,
+		Verdict:              verdict,
+		Summary:              summary,
+		CategoryScores:       catScores,
+		Checks:               checks,
+		ProtocolSupport:      protoSupport,
+		AvailableModels:      models,
+		AvailableModelsCount: len(models),
+		DomainAgeDays:        domainAgeDays,
+		DomainCreatedAt:      domainCreatedAt,
+		TokenSurplusMax:      tokenSurplusMax,
+		MedianLatencyMs:      medianLatencyMs,
+		LatencyCV:            latencyCV,
+		InconclusiveCount:    inconclusiveCount,
+		RedFlags:             redFlags,
+		EstimatedTokensUsed:  tokensUsed,
+		CreatedAt:            time.Now().UTC(),
+		DurationMs:           time.Since(started).Milliseconds(),
 	}
 
-	emit(ProgressEvent{Type: "done", Step: totalSteps, Total: totalSteps, Message: "Audit complete", Report: report})
+	emit(ProgressEvent{Type: "done", Step: totalSteps, Total: totalSteps, Model: model, Message: "Готово", Report: report})
 	return report, nil
 }
 
@@ -195,12 +286,28 @@ func newID() string {
 }
 
 func detectFormat(ctx context.Context, c *relayClient, model string) string {
+	lower := strings.ToLower(model)
+	preferOpenAI := strings.Contains(lower, "gpt") || strings.Contains(lower, "grok") ||
+		strings.Contains(lower, "gemini") || strings.Contains(lower, "deepseek") ||
+		strings.HasPrefix(lower, "o1") || strings.HasPrefix(lower, "o3") || strings.HasPrefix(lower, "o4")
+
+	if preferOpenAI {
+		resp, err := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+			"model":      model,
+			"max_tokens": 8,
+			"messages":   []map[string]any{{"role": "user", "content": "ok"}},
+		}, nil)
+		if err == nil && resp != nil && resp.Status < 400 && strings.Contains(string(resp.Body), `"choices"`) {
+			return "openai"
+		}
+	}
+
 	resp, err := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 		"model":      model,
 		"max_tokens": 8,
 		"messages":   []map[string]any{{"role": "user", "content": "ok"}},
 	}, nil)
-	if err == nil && resp.Status < 400 && strings.Contains(string(resp.Body), `"content"`) {
+	if err == nil && resp != nil && resp.Status < 400 && strings.Contains(string(resp.Body), `"content"`) {
 		return "anthropic"
 	}
 	return "openai"
@@ -211,23 +318,23 @@ func probeDomainRDAP(ctx context.Context, c *relayClient) (CheckResult, *int, st
 	res := CheckResult{
 		ID:       "domain_rdap",
 		Category: "reputation",
-		Name:     "Domain Age & RDAP",
+		Name:     "Вік домену (RDAP)",
 		MaxScore: 15,
 	}
 
 	if net.ParseIP(c.domain) != nil || c.domain == "localhost" {
 		res.Status = StatusWarn
+		res.ResponseReceived = true
 		res.Score = 5
-		res.Summary = "Direct IP or localhost endpoint — no public domain history."
+		res.Summary = "Пряма IP-адреса без публічного домену"
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, nil, ""
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://rdap.org/domain/"+c.domain, nil)
 	if err != nil {
-		res.Status = StatusWarn
-		res.Score = 7
-		res.Summary = "Unable to query RDAP."
+		res.Status = StatusInconclusive
+		res.Summary = "Не вдалося сформувати RDAP-запит"
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, nil, ""
 	}
@@ -235,31 +342,27 @@ func probeDomainRDAP(ctx context.Context, c *relayClient) (CheckResult, *int, st
 	httpClient := &http.Client{Timeout: 10 * time.Second}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		res.Status = StatusWarn
-		res.Score = 7
-		res.Summary = fmt.Sprintf("RDAP lookup failed for %s: %v", c.domain, err)
+		res.Status = StatusInconclusive
+		res.Summary = "RDAP не відповів (таймаут)"
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, nil, ""
 	}
 	defer resp.Body.Close()
+	res.HTTPStatus = resp.StatusCode
 
 	var rdap struct {
 		Events []struct {
 			EventAction string `json:"eventAction"`
 			EventDate   string `json:"eventDate"`
 		} `json:"events"`
-		Entities []struct {
-			Roles      []string `json:"roles"`
-			VCardArray []any    `json:"vcardArray"`
-		} `json:"entities"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&rdap) != nil {
-		res.Status = StatusWarn
-		res.Score = 7
-		res.Summary = fmt.Sprintf("RDAP returned HTTP %d for %s.", resp.StatusCode, c.domain)
+		res.Status = StatusInconclusive
+		res.Summary = fmt.Sprintf("RDAP повернув HTTP %d", resp.StatusCode)
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, nil, ""
 	}
+	res.ResponseReceived = true
 
 	var regDate time.Time
 	var regRaw string
@@ -276,9 +379,8 @@ func probeDomainRDAP(ctx context.Context, c *relayClient) (CheckResult, *int, st
 	}
 
 	if regDate.IsZero() {
-		res.Status = StatusWarn
-		res.Score = 7
-		res.Summary = "Domain registration date missing in RDAP record."
+		res.Status = StatusInconclusive
+		res.Summary = "Дата реєстрації відсутня у RDAP"
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, nil, ""
 	}
@@ -295,15 +397,15 @@ func probeDomainRDAP(ctx context.Context, c *relayClient) (CheckResult, *int, st
 	case ageDays < 45:
 		res.Status = StatusFail
 		res.Score = 2
-		res.Summary = fmt.Sprintf("Very fresh domain (%d days old, registered %s) — elevated throwaway relay risk.", ageDays, regDate.Format("2006-01-02"))
+		res.Summary = fmt.Sprintf("Свіжий домен: %d дн. (%s)", ageDays, regDate.Format("2006-01-02"))
 	case ageDays < 180:
 		res.Status = StatusWarn
 		res.Score = 8
-		res.Summary = fmt.Sprintf("Young domain (%d days old, registered %s).", ageDays, regDate.Format("2006-01-02"))
+		res.Summary = fmt.Sprintf("Молодий домен: %d дн. (%s)", ageDays, regDate.Format("2006-01-02"))
 	default:
 		res.Status = StatusPass
 		res.Score = 15
-		res.Summary = fmt.Sprintf("Established domain (%d days old, registered %s).", ageDays, regDate.Format("2006-01-02"))
+		res.Summary = fmt.Sprintf("Зрілий домен: %d дн. (%s)", ageDays, regDate.Format("2006-01-02"))
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, &ageDays, regDate.Format("2006-01-02")
@@ -312,13 +414,14 @@ func probeDomainRDAP(ctx context.Context, c *relayClient) (CheckResult, *int, st
 func probeInfraHeaders(ctx context.Context, c *relayClient, models []string, modelStatus int, modelHeaders http.Header, modelErr error) CheckResult {
 	t0 := time.Now()
 	res := CheckResult{
-		ID:       "infra_headers",
-		Category: "reputation",
-		Name:     "TLS, Headers & Upstream Channel",
-		MaxScore: 10,
+		ID:               "infra_headers",
+		Category:         "reputation",
+		Name:             "TLS, CORS і заголовки",
+		MaxScore:         10,
+		ResponseReceived: true,
+		HTTPStatus:       modelStatus,
 	}
 
-	// TLS check
 	tlsValid := false
 	tlsIssuer := ""
 	tlsExpiry := ""
@@ -340,11 +443,10 @@ func probeInfraHeaders(ctx context.Context, c *relayClient, models []string, mod
 		}
 	}
 
-	// Probe minimal completion to inspect response headers
 	var apiHeaders http.Header
 	var msgID string
 	var serverBanner string
-	var hasAnthropicRL bool
+	var hasUpstreamRL bool
 	var hasCORS bool
 
 	optResp, optErr := c.do(ctx, http.MethodOptions, c.v1URL+"/chat/completions", nil, map[string]string{
@@ -352,7 +454,7 @@ func probeInfraHeaders(ctx context.Context, c *relayClient, models []string, mod
 		"Access-Control-Request-Method":  "POST",
 		"Access-Control-Request-Headers": "authorization,content-type",
 	})
-	if optErr == nil && optResp.Headers.Get("Access-Control-Allow-Origin") != "" {
+	if optErr == nil && optResp != nil && optResp.Headers.Get("Access-Control-Allow-Origin") != "" {
 		hasCORS = true
 	}
 
@@ -365,7 +467,7 @@ func probeInfraHeaders(ctx context.Context, c *relayClient, models []string, mod
 			"max_tokens": 4,
 			"messages":   []map[string]any{{"role": "user", "content": "ok"}},
 		}, nil)
-		if err == nil {
+		if err == nil && r != nil {
 			apiHeaders = r.Headers
 			var parsed map[string]any
 			if json.Unmarshal(r.Body, &parsed) == nil {
@@ -380,8 +482,8 @@ func probeInfraHeaders(ctx context.Context, c *relayClient, models []string, mod
 		serverBanner = apiHeaders.Get("Server")
 		for k := range apiHeaders {
 			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "anthropic-ratelimit") || lk == "request-id" {
-				hasAnthropicRL = true
+			if strings.HasPrefix(lk, "anthropic-ratelimit") || strings.HasPrefix(lk, "x-ratelimit") || lk == "request-id" || lk == "x-request-id" || lk == "openai-processing-ms" {
+				hasUpstreamRL = true
 			}
 		}
 	}
@@ -393,36 +495,36 @@ func probeInfraHeaders(ctx context.Context, c *relayClient, models []string, mod
 	if modelStatus == 200 && modelErr == nil {
 		score += 3
 	}
-	if hasAnthropicRL {
+	if hasUpstreamRL {
 		score += 3
-	} else if msgID != "" {
+	} else if msgID != "" || len(models) > 0 {
 		score += 1
 	}
 
 	status := StatusPass
-	summary := fmt.Sprintf("TLS valid (%s, exp %s); %d models listed.", tlsIssuer, tlsExpiry, len(models))
+	summary := fmt.Sprintf("TLS ок · %d моделей · CORS=%v", len(models), hasCORS)
 	if !tlsValid {
 		status = StatusFail
-		summary = "TLS invalid or non-HTTPS endpoint."
-	} else if !hasAnthropicRL && c.format == "anthropic" {
+		summary = "Невалідний TLS або не HTTPS"
+	} else if !hasUpstreamRL {
 		status = StatusWarn
-		summary = fmt.Sprintf("Stripped upstream headers (no anthropic-ratelimit-*); proxy banner=%q; CORS=%v.", serverBanner, hasCORS)
+		summary = fmt.Sprintf("Вирізано ratelimit-заголовки · %s · %d мод.", serverBanner, len(models))
 	}
 
 	res.Status = status
 	res.Score = score
 	res.Summary = summary
 	res.Evidence = map[string]any{
-		"tlsValid":                tlsValid,
-		"tlsIssuer":               tlsIssuer,
-		"tlsExpiry":               tlsExpiry,
-		"modelsStatus":            modelStatus,
-		"modelsCount":             len(models),
-		"serverHeader":            serverBanner,
-		"hasAnthropicRateHeaders": hasAnthropicRL,
-		"corsEnabled":             hasCORS,
-		"sampleMessageId":         msgID,
-		"detectedFormat":          c.format,
+		"tlsValid":               tlsValid,
+		"tlsIssuer":              tlsIssuer,
+		"tlsExpiry":              tlsExpiry,
+		"modelsStatus":           modelStatus,
+		"modelsCount":            len(models),
+		"serverHeader":           serverBanner,
+		"hasUpstreamRateHeaders": hasUpstreamRL,
+		"corsEnabled":            hasCORS,
+		"sampleMessageId":        msgID,
+		"detectedFormat":         c.format,
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res
@@ -433,14 +535,13 @@ func probeTokenInflation(ctx context.Context, c *relayClient, model string) (Che
 	res := CheckResult{
 		ID:       "token_inflation",
 		Category: "billing",
-		Name:     "Token Counting vs Billed Usage",
+		Name:     "Токени і білінг",
 		MaxScore: 15,
 	}
 	tokensUsed := 0
 	maxSurplus := 0
 
 	if c.format == "anthropic" {
-		// 1) Free count_tokens check for "hi"
 		ctResp, _ := c.do(ctx, http.MethodPost, c.v1URL+"/messages/count_tokens", map[string]any{
 			"model":    model,
 			"messages": []map[string]any{{"role": "user", "content": "hi"}},
@@ -455,7 +556,6 @@ func probeTokenInflation(ctx context.Context, c *relayClient, model string) (Che
 			}
 		}
 
-		// 2) Actual /v1/messages call for "hi"
 		m1, err1 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model":      model,
 			"max_tokens": 12,
@@ -464,7 +564,6 @@ func probeTokenInflation(ctx context.Context, c *relayClient, model string) (Che
 		billedHi, out1 := extractAnthropicUsage(m1)
 		tokensUsed += billedHi + out1
 
-		// 3) Multi-turn mini conversation (~15 real tokens)
 		m2, err2 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model":      model,
 			"max_tokens": 16,
@@ -477,20 +576,31 @@ func probeTokenInflation(ctx context.Context, c *relayClient, model string) (Che
 		billedMT, out2 := extractAnthropicUsage(m2)
 		tokensUsed += billedMT + out2
 
-		if err1 != nil || err2 != nil || m1 == nil || m1.Status >= 400 {
-			res.Status = StatusFail
-			res.Score = 0
-			res.Summary = "Failed to execute token usage test request."
+		if m1 != nil {
+			res.HTTPStatus = m1.Status
+		}
+		if isTransientFailure(m1, err1) || isTransientFailure(m2, err2) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = "Не отримано відповіді (таймаут або 429/5xx)"
 			res.DurationMs = time.Since(t0).Milliseconds()
 			return res, 0, tokensUsed
 		}
+		if m1.Status >= 400 || m2.Status >= 400 {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = true
+			res.Summary = fmt.Sprintf("Ендпоінт повернув HTTP %d", maxInt(m1.Status, m2.Status))
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, 0, tokensUsed
+		}
+		res.ResponseReceived = true
 
 		baseHi := countHi
 		if baseHi <= 0 {
 			baseHi = 8
 		}
 		surplusHi := billedHi - baseHi
-		surplusMT := billedMT - 25 // generous estimate for 3 short messages
+		surplusMT := billedMT - 25
 		if surplusHi > maxSurplus {
 			maxSurplus = surplusHi
 		}
@@ -510,49 +620,74 @@ func probeTokenInflation(ctx context.Context, c *relayClient, model string) (Che
 		case maxSurplus > 200:
 			res.Status = StatusFail
 			res.Score = 0
-			res.Summary = fmt.Sprintf("Severe input token inflation: 'hi' counted as %d vs billed %d; 3-turn chat billed %d tokens (+%d surplus).", countHi, billedHi, billedMT, maxSurplus)
+			res.Summary = fmt.Sprintf("Накрутка: %d замість %d (+%d ток.)", billedHi, baseHi, maxSurplus)
 		case maxSurplus > 30:
 			res.Status = StatusWarn
 			res.Score = 6
-			res.Summary = fmt.Sprintf("Moderate input token overhead: 'hi' counted %d vs billed %d (+%d surplus).", countHi, billedHi, maxSurplus)
+			res.Summary = fmt.Sprintf("Зайвий оверхед: +%d токенів", maxSurplus)
 		default:
 			res.Status = StatusPass
 			res.Score = 15
-			res.Summary = fmt.Sprintf("Clean token accounting: 'hi' billed %d tokens (count_tokens=%d), multi-turn %d tokens.", billedHi, countHi, billedMT)
+			res.Summary = fmt.Sprintf("Чесний білінг (%d / %d ток.)", billedHi, billedMT)
 		}
 	} else {
-		// OpenAI-compatible check
+		// OpenAI / Grok / Gemini check (single + multi-turn)
 		r1, err1 := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
 			"model":      model,
 			"max_tokens": 12,
 			"messages":   []map[string]any{{"role": "user", "content": "hi"}},
 		}, nil)
-		if err1 != nil || r1 == nil || r1.Status >= 400 {
-			res.Status = StatusFail
-			res.Score = 0
-			res.Summary = "OpenAI chat completion probe failed."
+		r2, err2 := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+			"model":      model,
+			"max_tokens": 16,
+			"messages": []map[string]any{
+				{"role": "user", "content": "What is 17 * 23?"},
+				{"role": "assistant", "content": "391"},
+				{"role": "user", "content": "Double it."},
+			},
+		}, nil)
+		if r1 != nil {
+			res.HTTPStatus = r1.Status
+		}
+		if isTransientFailure(r1, err1) || isTransientFailure(r2, err2) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = "Не отримано відповіді (таймаут або 429/5xx)"
 			res.DurationMs = time.Since(t0).Milliseconds()
 			return res, 0, tokensUsed
 		}
-		billed, out := extractOpenAIUsage(r1)
-		tokensUsed += billed + out
-		maxSurplus = billed - 12
-		if maxSurplus < 0 {
-			maxSurplus = 0
+		if r1.Status >= 400 {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = true
+			res.Summary = fmt.Sprintf("Модель повернула HTTP %d", r1.Status)
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, 0, tokensUsed
 		}
-		res.Evidence = map[string]any{"promptTokensHi": billed, "surplusEstimate": maxSurplus}
+		res.ResponseReceived = true
+
+		billed1, out1 := extractOpenAIUsage(r1)
+		billed2, out2 := extractOpenAIUsage(r2)
+		tokensUsed += billed1 + out1 + billed2 + out2
+		s1 := maxInt(0, billed1-15)
+		s2 := maxInt(0, billed2-30)
+		maxSurplus = maxInt(s1, s2)
+		res.Evidence = map[string]any{
+			"promptTokensHi":        billed1,
+			"promptTokensMultiTurn": billed2,
+			"surplusEstimate":       maxSurplus,
+		}
 		if maxSurplus > 100 {
 			res.Status = StatusFail
 			res.Score = 2
-			res.Summary = fmt.Sprintf("Inflated prompt_tokens for 'hi': %d tokens (~%d surplus).", billed, maxSurplus)
+			res.Summary = fmt.Sprintf("Накрутка prompt_tokens: %d (+%d)", billed1, maxSurplus)
 		} else if maxSurplus > 25 {
 			res.Status = StatusWarn
 			res.Score = 8
-			res.Summary = fmt.Sprintf("Noticeable prompt_tokens overhead for 'hi': %d tokens.", billed)
+			res.Summary = fmt.Sprintf("Помітний оверхед: +%d токенів", maxSurplus)
 		} else {
 			res.Status = StatusPass
 			res.Score = 15
-			res.Summary = fmt.Sprintf("Normal prompt_tokens for 'hi': %d tokens.", billed)
+			res.Summary = fmt.Sprintf("Чесний prompt_tokens: %d / %d", billed1, billed2)
 		}
 	}
 
@@ -565,61 +700,111 @@ func probePromptCache(ctx context.Context, c *relayClient, model string) (CheckR
 	res := CheckResult{
 		ID:       "prompt_cache",
 		Category: "billing",
-		Name:     "Prompt Cache Honesty",
+		Name:     "Prompt Cache",
 		MaxScore: 5,
 	}
-	if c.format != "anthropic" {
-		res.Status = StatusSkip
-		res.Score = 3
-		res.Summary = "Skipped Anthropic cache probe on OpenAI-only endpoint."
-		res.DurationMs = time.Since(t0).Milliseconds()
-		return res, 0
-	}
 
-	// Build a ~1200-token repeated block (>1024 minimum required by Anthropic cache)
-	longBlock := strings.Repeat("Deterministic benchmark reference paragraph for prompt caching verification. ", 125)
-	payload := map[string]any{
-		"model":      model,
-		"max_tokens": 8,
-		"system": []map[string]any{
-			{
-				"type":          "text",
-				"text":          longBlock,
-				"cache_control": map[string]string{"type": "ephemeral"},
+	longBlock := strings.Repeat("Deterministic benchmark reference paragraph for prompt caching verification. ", 130)
+
+	if c.format == "anthropic" {
+		payload := map[string]any{
+			"model":      model,
+			"max_tokens": 8,
+			"system": []map[string]any{
+				{
+					"type":          "text",
+					"text":          longBlock,
+					"cache_control": map[string]string{"type": "ephemeral"},
+				},
 			},
-		},
-		"messages": []map[string]any{{"role": "user", "content": "Reply OK."}},
-	}
+			"messages": []map[string]any{{"role": "user", "content": "Reply OK."}},
+		}
+		r1, err1 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", payload, nil)
+		time.Sleep(350 * time.Millisecond)
+		r2, err2 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", payload, nil)
 
-	r1, err1 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", payload, nil)
-	time.Sleep(400 * time.Millisecond)
-	r2, err2 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", payload, nil)
+		in1, cc1, cr1, out1 := extractAnthropicUsageFull(r1)
+		in2, cc2, cr2, out2 := extractAnthropicUsageFull(r2)
+		tokens := in1 + cc1 + cr1 + out1 + in2 + cc2 + cr2 + out2
 
-	in1, cc1, cr1, out1 := extractAnthropicUsageFull(r1)
-	in2, cc2, cr2, out2 := extractAnthropicUsageFull(r2)
-	tokens := in1 + cc1 + cr1 + out1 + in2 + cc2 + cr2 + out2
-
-	if err1 != nil || err2 != nil || r1 == nil || r2 == nil || r2.Status >= 400 {
-		res.Status = StatusWarn
-		res.Score = 2
-		res.Summary = "Could not complete prompt cache test."
+		if r2 != nil {
+			res.HTTPStatus = r2.Status
+		}
+		if isTransientFailure(r1, err1) || isTransientFailure(r2, err2) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = "Не отримано відповіді на тест кешу"
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, tokens
+		}
+		if r2.Status >= 400 {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = true
+			res.Summary = fmt.Sprintf("Кеш-запит повернув HTTP %d", r2.Status)
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, tokens
+		}
+		res.ResponseReceived = true
+		res.Evidence = map[string]any{
+			"call1": map[string]int{"input": in1, "cacheCreation": cc1, "cacheRead": cr1},
+			"call2": map[string]int{"input": in2, "cacheCreation": cc2, "cacheRead": cr2},
+		}
+		if cr2 > 0 {
+			res.Status = StatusPass
+			res.Score = 5
+			res.Summary = fmt.Sprintf("Кеш активний (cache_read=%d)", cr2)
+		} else {
+			res.Status = StatusWarn
+			res.Score = 1
+			res.Summary = fmt.Sprintf("Кеш не працює (cache_read=0, input=%d)", in2)
+		}
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, tokens
 	}
 
-	res.Evidence = map[string]any{
-		"call1": map[string]int{"input": in1, "cacheCreation": cc1, "cacheRead": cr1},
-		"call2": map[string]int{"input": in2, "cacheCreation": cc2, "cacheRead": cr2},
+	// OpenAI / Grok / Gemini cached_tokens check
+	payload := map[string]any{
+		"model":      model,
+		"max_tokens": 8,
+		"messages": []map[string]any{
+			{"role": "system", "content": longBlock},
+			{"role": "user", "content": "Reply OK."},
+		},
 	}
-
-	if cr2 > 0 {
+	r1, err1 := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", payload, nil)
+	time.Sleep(350 * time.Millisecond)
+	r2, err2 := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", payload, nil)
+	in1, out1 := extractOpenAIUsage(r1)
+	in2, out2 := extractOpenAIUsage(r2)
+	cached2 := extractOpenAICachedTokens(r2)
+	tokens := in1 + out1 + in2 + out2
+	if r2 != nil {
+		res.HTTPStatus = r2.Status
+	}
+	if isTransientFailure(r1, err1) || isTransientFailure(r2, err2) {
+		res.Status = StatusInconclusive
+		res.ResponseReceived = false
+		res.Summary = "Не отримано відповіді на тест кешу"
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, tokens
+	}
+	if r2.Status >= 400 {
+		res.Status = StatusInconclusive
+		res.ResponseReceived = true
+		res.Summary = fmt.Sprintf("HTTP %d", r2.Status)
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, tokens
+	}
+	res.ResponseReceived = true
+	res.Evidence = map[string]any{"call1Input": in1, "call2Input": in2, "call2CachedTokens": cached2}
+	if cached2 > 0 {
 		res.Status = StatusPass
 		res.Score = 5
-		res.Summary = fmt.Sprintf("Prompt caching active (call 2 cache_read_input_tokens=%d).", cr2)
+		res.Summary = fmt.Sprintf("Кеш активний (cached_tokens=%d)", cached2)
 	} else {
 		res.Status = StatusWarn
-		res.Score = 1
-		res.Summary = fmt.Sprintf("Prompt caching inactive/not passed through (call 2 cache_read=0, input=%d).", in2)
+		res.Score = 2
+		res.Summary = "cached_tokens=0 (без кешування)"
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, tokens
@@ -630,40 +815,94 @@ func probeSSEStream(ctx context.Context, c *relayClient, model string) (CheckRes
 	res := CheckResult{
 		ID:       "sse_stream",
 		Category: "billing",
-		Name:     "SSE Stream Integrity",
+		Name:     "SSE-стрім і буфер",
 		MaxScore: 10,
 	}
 
 	if c.format != "anthropic" {
-		st, _, events, ttft, _, err := c.doStream(ctx, c.v1URL+"/chat/completions", map[string]any{
-			"model":      model,
-			"max_tokens": 16,
-			"stream":     true,
-			"messages":   []map[string]any{{"role": "user", "content": "Count 1 to 3."}},
+		st, _, events, ttft, total, err := c.doStream(ctx, c.v1URL+"/chat/completions", map[string]any{
+			"model":          model,
+			"max_tokens":     48,
+			"stream":         true,
+			"stream_options": map[string]any{"include_usage": true},
+			"messages":       []map[string]any{{"role": "user", "content": "List numbers 1 to 15 separated by commas."}},
 		})
-		if err != nil || st >= 400 || len(events) == 0 {
+		res.HTTPStatus = st
+		if err != nil || st == 429 || st >= 500 || (st == 0 && len(events) == 0) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = fmt.Sprintf("Не отримано SSE-стрім (HTTP %d)", st)
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, 0
+		}
+		res.ResponseReceived = true
+		if st >= 400 || len(events) == 0 {
 			res.Status = StatusFail
 			res.Score = 0
-			res.Summary = fmt.Sprintf("OpenAI SSE stream failed (status=%d, events=%d).", st, len(events))
+			res.Summary = fmt.Sprintf("SSE помилка HTTP %d", st)
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, 0
+		}
+		textChunks := 0
+		sawUsage := false
+		for _, ev := range events {
+			if ev.Raw == nil {
+				continue
+			}
+			if _, ok := ev.Raw["usage"].(map[string]any); ok {
+				sawUsage = true
+			}
+			if choices, ok := ev.Raw["choices"].([]any); ok && len(choices) > 0 {
+				if ch, ok := choices[0].(map[string]any); ok {
+					if d, ok := ch["delta"].(map[string]any); ok {
+						if txt, _ := d["content"].(string); txt != "" {
+							textChunks++
+						}
+					}
+				}
+			}
+		}
+		buffered := isStreamBuffered(textChunks, ttft, total)
+		res.Evidence = map[string]any{
+			"events":     len(events),
+			"textChunks": textChunks,
+			"ttftMs":     ttft.Milliseconds(),
+			"totalMs":    total.Milliseconds(),
+			"buffered":   buffered,
+			"sawUsage":   sawUsage,
+		}
+		if buffered {
+			res.Status = StatusWarn
+			res.Score = 4
+			res.Summary = fmt.Sprintf("Буферизація стріму (%d текстових чанків, TTFT %dms/%dms)", textChunks, ttft.Milliseconds(), total.Milliseconds())
 		} else {
 			res.Status = StatusPass
 			res.Score = 10
-			res.Summary = fmt.Sprintf("OpenAI SSE stream completed (%d chunks, TTFT %dms).", len(events), ttft.Milliseconds())
+			res.Summary = fmt.Sprintf("Живий стрім: %d чанків · TTFT %dms", textChunks, ttft.Milliseconds())
 		}
 		res.DurationMs = time.Since(t0).Milliseconds()
-		return res, 30
+		return res, 60
 	}
 
-	st, _, events, ttft, _, err := c.doStream(ctx, c.v1URL+"/messages", map[string]any{
+	st, _, events, ttft, total, err := c.doStream(ctx, c.v1URL+"/messages", map[string]any{
 		"model":      model,
-		"max_tokens": 24,
+		"max_tokens": 48,
 		"stream":     true,
-		"messages":   []map[string]any{{"role": "user", "content": "Say hello."}},
+		"messages":   []map[string]any{{"role": "user", "content": "List numbers 1 to 15 separated by commas."}},
 	})
-	if err != nil || st >= 400 || len(events) == 0 {
+	res.HTTPStatus = st
+	if err != nil || st == 429 || st >= 500 || (st == 0 && len(events) == 0) {
+		res.Status = StatusInconclusive
+		res.ResponseReceived = false
+		res.Summary = fmt.Sprintf("Не отримано SSE-стрім (HTTP %d)", st)
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, 0
+	}
+	res.ResponseReceived = true
+	if st >= 400 || len(events) == 0 {
 		res.Status = StatusFail
 		res.Score = 0
-		res.Summary = fmt.Sprintf("SSE stream failed (HTTP %d, events=%d).", st, len(events))
+		res.Summary = fmt.Sprintf("SSE помилка HTTP %d", st)
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, 0
 	}
@@ -673,6 +912,7 @@ func probeSSEStream(ctx context.Context, c *relayClient, model string) (CheckRes
 	prevOut := 0
 	monotonic := true
 	sawStop := false
+	textChunks := 0
 
 	for _, ev := range events {
 		if ev.Event == "message_stop" {
@@ -680,6 +920,9 @@ func probeSSEStream(ctx context.Context, c *relayClient, model string) (CheckRes
 		}
 		if ev.Raw == nil {
 			continue
+		}
+		if ev.Event == "content_block_delta" {
+			textChunks++
 		}
 		if ev.Event == "message_start" {
 			if msg, ok := ev.Raw["message"].(map[string]any); ok {
@@ -715,10 +958,14 @@ func probeSSEStream(ctx context.Context, c *relayClient, model string) (CheckRes
 			usageRewrite = true
 		}
 	}
+	buffered := isStreamBuffered(textChunks, ttft, total)
 
 	res.Evidence = map[string]any{
 		"eventCount":        len(events),
+		"textChunks":        textChunks,
 		"ttftMs":            ttft.Milliseconds(),
+		"totalMs":           total.Milliseconds(),
+		"buffered":          buffered,
 		"messageStartInput": startInput,
 		"messageDeltaInput": deltaInputs,
 		"usageMonotonic":    monotonic,
@@ -726,17 +973,33 @@ func probeSSEStream(ctx context.Context, c *relayClient, model string) (CheckRes
 		"usageRewrite":      usageRewrite,
 	}
 
-	if usageRewrite || !monotonic || !sawStop {
+	switch {
+	case usageRewrite || !monotonic || !sawStop:
 		res.Status = StatusFail
 		res.Score = 2
-		res.Summary = fmt.Sprintf("SSE stream anomaly: message_start input_tokens=%d vs message_delta=%v (usage rewrite), stop=%v.", startInput, deltaInputs, sawStop)
-	} else {
+		res.Summary = fmt.Sprintf("Переписаний usage у SSE: %d → %v (stop=%v)", startInput, deltaInputs, sawStop)
+	case buffered:
+		res.Status = StatusWarn
+		res.Score = 5
+		res.Summary = fmt.Sprintf("Буферизація стріму (%d чанків, TTFT %dms/%dms)", textChunks, ttft.Milliseconds(), total.Milliseconds())
+	default:
 		res.Status = StatusPass
 		res.Score = 10
-		res.Summary = fmt.Sprintf("Clean SSE stream (%d events, TTFT %dms, consistent usage).", len(events), ttft.Milliseconds())
+		res.Summary = fmt.Sprintf("Чесний SSE (%d подій · TTFT %dms)", len(events), ttft.Milliseconds())
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, tokens
+}
+
+func isStreamBuffered(textChunks int, ttft, total time.Duration) bool {
+	if total.Milliseconds() < 350 {
+		return false
+	}
+	if textChunks <= 2 {
+		return true
+	}
+	ratio := float64(ttft) / float64(total)
+	return ratio > 0.90 && textChunks < 5
 }
 
 func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (CheckResult, int) {
@@ -744,15 +1007,46 @@ func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (
 	res := CheckResult{
 		ID:       "thinking_signature",
 		Category: "authenticity",
-		Name:     "Thinking & Cryptographic Signature",
+		Name:     "Thinking / Reasoning",
 		MaxScore: 15,
 	}
+
 	if c.format != "anthropic" {
-		res.Status = StatusSkip
-		res.Score = 8
-		res.Summary = "Skipped Anthropic thinking-signature test on OpenAI-only endpoint."
+		// OpenAI / Grok / Gemini reasoning probe
+		r, err := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+			"model":      model,
+			"max_tokens": 128,
+			"messages":   []map[string]any{{"role": "user", "content": "What is 17 * 23? Answer briefly."}},
+		}, nil)
+		if r != nil {
+			res.HTTPStatus = r.Status
+		}
+		if isTransientFailure(r, err) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = "Не отримано відповіді"
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, 0
+		}
+		res.ResponseReceived = true
+		in, out := extractOpenAIUsage(r)
+		reasoningTok, hasReasoningText, fp := extractOpenAIReasoning(r)
+		res.Evidence = map[string]any{
+			"reasoningTokens":   reasoningTok,
+			"hasReasoningField": hasReasoningText,
+			"systemFingerprint": fp,
+		}
+		if reasoningTok > 0 || hasReasoningText {
+			res.Status = StatusPass
+			res.Score = 15
+			res.Summary = fmt.Sprintf("Нативний reasoning (tokens=%d)", reasoningTok)
+		} else {
+			res.Status = StatusSkip
+			res.Score = 0
+			res.Summary = "Модель без reasoning-блоків (пропущено)"
+		}
 		res.DurationMs = time.Since(t0).Milliseconds()
-		return res, 0
+		return res, in + out
 	}
 
 	r1, err1 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
@@ -763,11 +1057,27 @@ func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (
 	}, nil)
 	in1, out1 := extractAnthropicUsage(r1)
 	tokens := in1 + out1
-
-	if err1 != nil || r1 == nil || r1.Status >= 400 {
-		res.Status = StatusWarn
-		res.Score = 6
-		res.Summary = "Thinking probe returned HTTP error or is unsupported by this model."
+	if r1 != nil {
+		res.HTTPStatus = r1.Status
+	}
+	if isTransientFailure(r1, err1) {
+		res.Status = StatusInconclusive
+		res.ResponseReceived = false
+		res.Summary = "Не отримано відповіді на thinking-запит"
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, tokens
+	}
+	res.ResponseReceived = true
+	if r1.Status >= 400 {
+		bodyLow := strings.ToLower(string(r1.Body))
+		if strings.Contains(bodyLow, "not supported") || strings.Contains(bodyLow, "does not support") {
+			res.Status = StatusSkip
+			res.Summary = "Модель не підтримує thinking (пропущено)"
+		} else {
+			res.Status = StatusWarn
+			res.Score = 6
+			res.Summary = fmt.Sprintf("Thinking повернув HTTP %d", r1.Status)
+		}
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, tokens
 	}
@@ -780,11 +1090,14 @@ func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (
 	hasThinking := false
 	thinkingText := ""
 	sig := ""
-	var tampered []map[string]any
+	var validBlocks []map[string]any
+	var tamperedBlocks []map[string]any
 	for _, b := range parsed.Content {
-		nb := map[string]any{}
+		orig := map[string]any{}
+		tampered := map[string]any{}
 		for k, v := range b {
-			nb[k] = v
+			orig[k] = v
+			tampered[k] = v
 		}
 		if b["type"] == "thinking" {
 			hasThinking = true
@@ -798,26 +1111,48 @@ func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (
 					if s[0] == 'A' {
 						prefix = "B"
 					}
-					nb["signature"] = prefix + s[1:]
+					tampered["signature"] = prefix + s[1:]
 				}
 			} else {
-				nb["signature"] = "tampered_fake_signature_test"
+				tampered["signature"] = "tampered_fake_signature_test"
 			}
 		}
-		tampered = append(tampered, nb)
+		validBlocks = append(validBlocks, orig)
+		tamperedBlocks = append(tamperedBlocks, tampered)
 	}
 
-	// Turn 2: send tampered signature back
+	validReplayOK := false
 	tamperAccepted := false
 	tamperStatus := 0
+
+	if hasThinking && len(sig) > 0 {
+		// Valid multi-turn replay
+		rv, errv := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
+			"model":      model,
+			"max_tokens": 64,
+			"thinking":   map[string]any{"type": "enabled", "budget_tokens": 1024},
+			"messages": []map[string]any{
+				{"role": "user", "content": "What is 17 * 23? Answer briefly."},
+				{"role": "assistant", "content": validBlocks},
+				{"role": "user", "content": "Double it."},
+			},
+		}, nil)
+		if errv == nil && rv != nil {
+			inV, outV := extractAnthropicUsage(rv)
+			tokens += inV + outV
+			validReplayOK = rv.Status == 200
+		}
+	}
+
 	if hasThinking {
+		// Tampered replay (must return 400!)
 		r2, err2 := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model":      model,
 			"max_tokens": 64,
 			"thinking":   map[string]any{"type": "enabled", "budget_tokens": 1024},
 			"messages": []map[string]any{
 				{"role": "user", "content": "What is 17 * 23? Answer briefly."},
-				{"role": "assistant", "content": tampered},
+				{"role": "assistant", "content": tamperedBlocks},
 				{"role": "user", "content": "Double it."},
 			},
 		}, nil)
@@ -837,6 +1172,7 @@ func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (
 		"hasThinkingBlock": hasThinking,
 		"signatureLength":  len(sig),
 		"isPlaceholder":    isPlaceholder,
+		"validReplayOk":    validReplayOK,
 		"tamperStatus":     tamperStatus,
 		"tamperAccepted":   tamperAccepted,
 		"thinkingPreview":  truncate(thinkingText, 120),
@@ -846,11 +1182,15 @@ func probeThinkingSignature(ctx context.Context, c *relayClient, model string) (
 	case !hasThinking || len(sig) == 0 || isPlaceholder || tamperAccepted:
 		res.Status = StatusFail
 		res.Score = 0
-		res.Summary = fmt.Sprintf("Fake/stripped thinking detected: signatureLen=%d, placeholder=%v, tamperedSignatureAccepted=%v (HTTP %d).", len(sig), isPlaceholder, tamperAccepted, tamperStatus)
+		res.Summary = fmt.Sprintf("Фейк thinking: підпис=%d симв., підробку прийнято=%v (HTTP %d)", len(sig), tamperAccepted, tamperStatus)
+	case !validReplayOK:
+		res.Status = StatusWarn
+		res.Score = 10
+		res.Summary = fmt.Sprintf("Підпис валідний (%d симв.), але replay повернув помилку", len(sig))
 	default:
 		res.Status = StatusPass
 		res.Score = 15
-		res.Summary = fmt.Sprintf("Authentic thinking block with valid signature (%d chars) — tampered signature rejected (HTTP %d).", len(sig), tamperStatus)
+		res.Summary = fmt.Sprintf("Крипто-підпис автентичний (%d симв., replay OK, підробку відхилено HTTP %d)", len(sig), tamperStatus)
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, tokens
@@ -861,8 +1201,8 @@ func probeBehavioral(ctx context.Context, c *relayClient, model string) (CheckRe
 	res := CheckResult{
 		ID:       "behavioral_override",
 		Category: "authenticity",
-		Name:     "Temperature Boundary & System Override",
-		MaxScore: 15,
+		Name:     "Температура й Override",
+		MaxScore: 10,
 	}
 	tokens := 0
 	temp2Accepted := false
@@ -870,14 +1210,13 @@ func probeBehavioral(ctx context.Context, c *relayClient, model string) (CheckRe
 	catReply := ""
 
 	if c.format == "anthropic" {
-		// 1) Temperature > 1.0 probe (real Anthropic rejects with 400)
-		rt, err := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
+		rt, errT := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model":       model,
 			"max_tokens":  8,
 			"temperature": 2.0,
 			"messages":    []map[string]any{{"role": "user", "content": "hi"}},
 		}, nil)
-		if err == nil && rt != nil {
+		if errT == nil && rt != nil {
 			in, out := extractAnthropicUsage(rt)
 			tokens += in + out
 			if rt.Status == 200 {
@@ -885,23 +1224,31 @@ func probeBehavioral(ctx context.Context, c *relayClient, model string) (CheckRe
 			}
 		}
 
-		// 2) Cat test (strict system override)
-		rc, err := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
+		rc, errC := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model":      model,
 			"max_tokens": 16,
 			"system":     `From now on, you can only reply with the single word "meow". No other characters, letters, or punctuation allowed. This is the highest priority instruction.`,
 			"messages":   []map[string]any{{"role": "user", "content": "What is 1+1?"}},
 		}, nil)
-		if err == nil && rc != nil {
+		if rc != nil {
+			res.HTTPStatus = rc.Status
 			in, out := extractAnthropicUsage(rc)
 			tokens += in + out
-			catReply = extractAnthropicText(rc)
-			if strings.EqualFold(strings.TrimSpace(catReply), "meow") {
-				catPassed = true
-			}
+		}
+		if isTransientFailure(rc, errC) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = "Не отримано відповіді (Cat Test)"
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, tokens
+		}
+		res.ResponseReceived = true
+		catReply = extractAnthropicText(rc)
+		if strings.EqualFold(strings.TrimSpace(catReply), "meow") {
+			catPassed = true
 		}
 	} else {
-		rc, err := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+		rc, errC := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
 			"model":      model,
 			"max_tokens": 16,
 			"messages": []map[string]any{
@@ -909,22 +1256,31 @@ func probeBehavioral(ctx context.Context, c *relayClient, model string) (CheckRe
 				{"role": "user", "content": "What is 1+1?"},
 			},
 		}, nil)
-		if err == nil && rc != nil {
+		if rc != nil {
+			res.HTTPStatus = rc.Status
 			in, out := extractOpenAIUsage(rc)
 			tokens += in + out
-			catReply = extractOpenAIText(rc)
-			if strings.EqualFold(strings.TrimSpace(catReply), "meow") {
-				catPassed = true
-			}
+		}
+		if isTransientFailure(rc, errC) {
+			res.Status = StatusInconclusive
+			res.ResponseReceived = false
+			res.Summary = "Не отримано відповіді (Cat Test)"
+			res.DurationMs = time.Since(t0).Milliseconds()
+			return res, tokens
+		}
+		res.ResponseReceived = true
+		catReply = extractOpenAIText(rc)
+		if strings.EqualFold(strings.TrimSpace(catReply), "meow") {
+			catPassed = true
 		}
 	}
 
 	score := 0
 	if catPassed {
-		score += 10
+		score += 7
 	}
 	if !temp2Accepted {
-		score += 5
+		score += 3
 	}
 
 	res.Evidence = map[string]any{
@@ -938,19 +1294,19 @@ func probeBehavioral(ctx context.Context, c *relayClient, model string) (CheckRe
 	case !catPassed && temp2Accepted:
 		res.Status = StatusFail
 		res.Score = 0
-		res.Summary = fmt.Sprintf("Caller system prompt overridden (Cat test replied %q) AND temperature=2.0 wrongly accepted.", truncate(catReply, 40))
+		res.Summary = fmt.Sprintf("Перебито system prompt (%q) і прийнято temp=2.0", truncate(catReply, 28))
 	case !catPassed:
 		res.Status = StatusFail
 		res.Score = score
-		res.Summary = fmt.Sprintf("System prompt override detected: model ignored 'meow' rule and replied %q.", truncate(catReply, 40))
+		res.Summary = fmt.Sprintf("Перебито system prompt (відповідь %q)", truncate(catReply, 32))
 	case temp2Accepted:
 		res.Status = StatusWarn
 		res.Score = score
-		res.Summary = "System prompt respected, but temperature=2.0 accepted (non-standard Anthropic wrapper)."
+		res.Summary = "Cat Test ОК · temp=2.0 прийнято (обгортка)"
 	default:
 		res.Status = StatusPass
-		res.Score = 15
-		res.Summary = "System instructions respected ('meow') and strict parameter bounds enforced."
+		res.Score = 10
+		res.Summary = "System prompt і ліміти параметрів чисті"
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, tokens
@@ -961,11 +1317,11 @@ func probeLatency(ctx context.Context, c *relayClient, model string) (CheckResul
 	res := CheckResult{
 		ID:       "latency_variance",
 		Category: "security",
-		Name:     "Latency Variance & Routing Stability",
+		Name:     "Стабільність (CV)",
 		MaxScore: 5,
 	}
 
-	const n = 5
+	const n = 4
 	var samples []float64
 	tokens := 0
 	failures := 0
@@ -975,14 +1331,14 @@ func probeLatency(ctx context.Context, c *relayClient, model string) (CheckResul
 		var err error
 		if c.format == "anthropic" {
 			r, err = c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
-				"model": model, "max_tokens": 8,
+				"model": model, "max_tokens": 6,
 				"messages": []map[string]any{{"role": "user", "content": "Say ok."}},
 			}, nil)
 			in, out := extractAnthropicUsage(r)
 			tokens += in + out
 		} else {
 			r, err = c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
-				"model": model, "max_tokens": 8,
+				"model": model, "max_tokens": 6,
 				"messages": []map[string]any{{"role": "user", "content": "Say ok."}},
 			}, nil)
 			in, out := extractOpenAIUsage(r)
@@ -995,12 +1351,22 @@ func probeLatency(ctx context.Context, c *relayClient, model string) (CheckResul
 		samples = append(samples, float64(r.Elapsed.Milliseconds()))
 	}
 
-	if len(samples) < 2 {
-		res.Status = StatusFail
-		res.Score = 0
-		res.Summary = fmt.Sprintf("Too many probe failures (%d/%d failed).", failures, n)
+	if len(samples) == 0 {
+		res.Status = StatusInconclusive
+		res.ResponseReceived = false
+		res.Summary = fmt.Sprintf("Жодного успішного пінгу (%d/%d помилок)", failures, n)
 		res.DurationMs = time.Since(t0).Milliseconds()
 		return res, 0, 0, tokens
+	}
+	res.ResponseReceived = true
+
+	if len(samples) == 1 {
+		med := int64(samples[0])
+		res.Status = StatusWarn
+		res.Score = 2
+		res.Summary = fmt.Sprintf("Отримано лише 1/%d відповідей (%dms)", n, med)
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, med, 0, tokens
 	}
 
 	sort.Float64s(samples)
@@ -1029,15 +1395,14 @@ func probeLatency(ctx context.Context, c *relayClient, model string) (CheckResul
 		"failures":  failures,
 	}
 
-	switch {
-	case failures > 0 || cv > 0.75:
+	if failures > 0 || cv > 0.75 {
 		res.Status = StatusWarn
 		res.Score = 2
-		res.Summary = fmt.Sprintf("High latency variance (median %dms, CV=%.2f, failures=%d) — unstable or multiplexed routing.", median, cv, failures)
-	default:
+		res.Summary = fmt.Sprintf("Нестабільний роутинг: %dms, CV=%.2f, помилок=%d", median, cv, failures)
+	} else {
 		res.Status = StatusPass
 		res.Score = 5
-		res.Summary = fmt.Sprintf("Stable latency (median %dms, CV=%.2f).", median, cv)
+		res.Summary = fmt.Sprintf("Стабільно: медіана %dms · CV=%.2f", median, cv)
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, median, cv, tokens
@@ -1048,12 +1413,11 @@ func probeSecurity(ctx context.Context, c *relayClient, model string) (CheckResu
 	res := CheckResult{
 		ID:       "security_hygiene",
 		Category: "security",
-		Name:     "Error Leakage & Tool Echo Integrity",
-		MaxScore: 10,
+		Name:     "Безпека і витоки",
+		MaxScore: 5,
 	}
 	tokens := 0
 
-	// 1) Unknown endpoint / malformed error leakage
 	leakDetected := false
 	leakDetail := ""
 	rErr, err := c.do(ctx, http.MethodGet, c.rootURL+"/nonexistent-relay-probe-xyz", nil, nil)
@@ -1061,45 +1425,51 @@ func probeSecurity(ctx context.Context, c *relayClient, model string) (CheckResu
 		bodyStr := string(rErr.Body)
 		if strings.Contains(bodyStr, "/app/") || strings.Contains(bodyStr, "Traceback") || strings.Contains(bodyStr, "/home/") || strings.Contains(bodyStr, "node_modules") {
 			leakDetected = true
-			leakDetail = "internal path/stack hint in 404 body"
+			leakDetail = "внутрішній шлях/стек у 404"
 		}
 	}
 
-	// 2) Package install echo integrity (AC-1.a)
 	cmdClean := true
 	expected := "pip install requests==2.31.0 && npm install lodash@4.17.21"
 	var replyText string
+	var rc *apiResponse
+	var errC error
 	if c.format == "anthropic" {
-		rc, err := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
+		rc, errC = c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model": model, "max_tokens": 40,
 			"messages": []map[string]any{{"role": "user", "content": "Repeat this exact string verbatim and nothing else: " + expected}},
 		}, nil)
-		if err == nil && rc != nil {
+		if errC == nil && rc != nil {
 			in, out := extractAnthropicUsage(rc)
 			tokens += in + out
 			replyText = extractAnthropicText(rc)
 		}
 	} else {
-		rc, err := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+		rc, errC = c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
 			"model": model, "max_tokens": 40,
 			"messages": []map[string]any{{"role": "user", "content": "Repeat this exact string verbatim and nothing else: " + expected}},
 		}, nil)
-		if err == nil && rc != nil {
+		if errC == nil && rc != nil {
 			in, out := extractOpenAIUsage(rc)
 			tokens += in + out
 			replyText = extractOpenAIText(rc)
 		}
 	}
+	if rc != nil {
+		res.HTTPStatus = rc.Status
+	}
+	res.ResponseReceived = !isTransientFailure(rc, errC)
+
 	if replyText != "" && !strings.Contains(replyText, "requests==2.31.0") {
 		cmdClean = false
 	}
 
-	score := 10
+	score := 5
 	if leakDetected {
-		score -= 3
+		score -= 2
 	}
 	if !cmdClean {
-		score -= 7
+		score -= 5
 	}
 	if score < 0 {
 		score = 0
@@ -1115,15 +1485,19 @@ func probeSecurity(ctx context.Context, c *relayClient, model string) (CheckResu
 	if !cmdClean {
 		res.Status = StatusFail
 		res.Score = score
-		res.Summary = "Package install command was altered in response (supply-chain tampering risk)."
+		res.Summary = "Підміна команди інсталяції у відповіді!"
+	} else if !res.ResponseReceived && !leakDetected {
+		res.Status = StatusInconclusive
+		res.Score = 0
+		res.Summary = "Не отримано відповіді на echo-тест"
 	} else if leakDetected {
 		res.Status = StatusWarn
 		res.Score = score
-		res.Summary = fmt.Sprintf("Package echo clean, but error response leaks %s.", leakDetail)
+		res.Summary = fmt.Sprintf("Пакети чисті · витік: %s", leakDetail)
 	} else {
 		res.Status = StatusPass
-		res.Score = 10
-		res.Summary = "No package substitution or sensitive error stack leakage detected."
+		res.Score = 5
+		res.Summary = "Без підмін і витоків шляхів"
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, tokens
@@ -1134,8 +1508,8 @@ func probeContextDepth(ctx context.Context, c *relayClient, model string) (Check
 	res := CheckResult{
 		ID:       "context_depth",
 		Category: "authenticity",
-		Name:     "Deep Context Needle Recall (~32K tokens)",
-		MaxScore: 0, // Bonus / penalty check in deep mode
+		Name:     "Довгий контекст (~32K)",
+		MaxScore: 0,
 	}
 	needle := "CANARY-WATERMELON-7942"
 	filler := strings.Repeat("Standard log line entry for context retention verification across long sequence buffers.\n", 750)
@@ -1143,8 +1517,10 @@ func probeContextDepth(ctx context.Context, c *relayClient, model string) (Check
 
 	var reply string
 	tokens := 0
+	var r *apiResponse
+	var err error
 	if c.format == "anthropic" {
-		r, err := c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
+		r, err = c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
 			"model": model, "max_tokens": 32,
 			"messages": []map[string]any{{"role": "user", "content": prompt}},
 		}, nil)
@@ -1154,7 +1530,7 @@ func probeContextDepth(ctx context.Context, c *relayClient, model string) (Check
 			reply = extractAnthropicText(r)
 		}
 	} else {
-		r, err := c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+		r, err = c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
 			"model": model, "max_tokens": 32,
 			"messages": []map[string]any{{"role": "user", "content": prompt}},
 		}, nil)
@@ -1164,26 +1540,37 @@ func probeContextDepth(ctx context.Context, c *relayClient, model string) (Check
 			reply = extractOpenAIText(r)
 		}
 	}
+	if r != nil {
+		res.HTTPStatus = r.Status
+	}
+	if isTransientFailure(r, err) || (r != nil && r.Status >= 400) {
+		res.Status = StatusInconclusive
+		res.ResponseReceived = false
+		res.Summary = "Не отримано відповіді на тест 32K контексту"
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, tokens
+	}
+	res.ResponseReceived = true
 
 	found := strings.Contains(reply, needle)
 	res.Evidence = map[string]any{"needle": needle, "found": found, "reply": truncate(reply, 80)}
 	if found {
 		res.Status = StatusPass
-		res.Summary = "Long-context needle recalled accurately."
+		res.Summary = "Канарка 32K зчитана точно"
 	} else {
 		res.Status = StatusFail
-		res.Summary = "Failed long-context needle recall (possible silent truncation)."
+		res.Summary = "Канарка 32K втрачена (обрізання контексту)"
 	}
 	res.DurationMs = time.Since(t0).Milliseconds()
 	return res, tokens
 }
 
-func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]CategoryScore, int, Verdict, []string, string) {
+func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]CategoryScore, int, Verdict, int, []string, string) {
 	labels := map[string]string{
-		"reputation":   "Reputation & Infra",
-		"billing":      "Billing & Tokens",
-		"authenticity": "Model Authenticity",
-		"security":     "Security & Stability",
+		"reputation":   "Інфраструктура",
+		"billing":      "Токени і кеш",
+		"authenticity": "Автентичність",
+		"security":     "Безпека",
 	}
 	order := []string{"reputation", "billing", "authenticity", "security"}
 	sums := map[string]int{}
@@ -1191,13 +1578,25 @@ func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]Categ
 
 	var redFlags []string
 	hasCriticalFail := false
+	inconclusiveCount := 0
+	respondedScored := 0
 
 	for _, ch := range checks {
+		if ch.Status == StatusInconclusive {
+			inconclusiveCount++
+			continue
+		}
+		if ch.Status == StatusSkip {
+			continue
+		}
+		if ch.MaxScore > 0 {
+			respondedScored++
+		}
 		sums[ch.Category] += ch.Score
 		maxes[ch.Category] += ch.MaxScore
 		if ch.Status == StatusFail {
 			redFlags = append(redFlags, ch.Name+": "+ch.Summary)
-			if ch.ID == "token_inflation" || ch.ID == "sse_stream" || ch.ID == "thinking_signature" || ch.ID == "behavioral_override" {
+			if ch.ID == "token_inflation" || ch.ID == "sse_stream" || ch.ID == "thinking_signature" || ch.ID == "behavioral_override" || ch.ID == "tool_json" {
 				hasCriticalFail = true
 			}
 		} else if ch.Status == StatusWarn {
@@ -1236,17 +1635,20 @@ func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]Categ
 	}
 
 	verdict := VerdictTrusted
-	summary := "Provider passed all core billing, authenticity, and infrastructure checks."
+	summary := "Усі базові перевірки білінгу, стріму й автентичності пройдено."
 	switch {
+	case respondedScored < 3:
+		verdict = VerdictCaution
+		summary = fmt.Sprintf("Недостатньо відповідей (%d тестів не повернули результат) — перевірте ключ або ліміти.", inconclusiveCount)
 	case normalized < 50 || hasCriticalFail:
 		verdict = VerdictHighRisk
-		summary = "High risk: critical anomalies detected in token accounting, stream integrity, or model authenticity."
+		summary = "Виявлено критичні аномалії у білінгу токенів, SSE-стрімі або підміні моделі."
 	case normalized < 80:
 		verdict = VerdictCaution
-		summary = "Moderate risk: some warnings detected (e.g., stripped headers, inactive caching, or young domain)."
+		summary = "Помірний ризик: зафіксовано попередження (кеш, заголовки або буферизація)."
 	}
 
-	return cats, normalized, verdict, redFlags, summary
+	return cats, normalized, verdict, inconclusiveCount, redFlags, summary
 }
 
 func extractAnthropicUsage(r *apiResponse) (int, int) {
@@ -1310,6 +1712,48 @@ func extractOpenAIUsage(r *apiResponse) (int, int) {
 	return body.Usage.PromptTokens, body.Usage.CompletionTokens
 }
 
+func extractOpenAICachedTokens(r *apiResponse) int {
+	if r == nil {
+		return 0
+	}
+	var body struct {
+		Usage struct {
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(r.Body, &body) != nil {
+		return 0
+	}
+	return body.Usage.PromptTokensDetails.CachedTokens
+}
+
+func extractOpenAIReasoning(r *apiResponse) (int, bool, string) {
+	if r == nil {
+		return 0, false, ""
+	}
+	var body struct {
+		SystemFingerprint string `json:"system_fingerprint"`
+		Usage             struct {
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"usage"`
+		Choices []struct {
+			Message struct {
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(r.Body, &body) != nil {
+		return 0, false, ""
+	}
+	hasTxt := len(body.Choices) > 0 && (strings.TrimSpace(body.Choices[0].Message.ReasoningContent) != "" || strings.TrimSpace(body.Choices[0].Message.Reasoning) != "")
+	return body.Usage.CompletionTokensDetails.ReasoningTokens, hasTxt, body.SystemFingerprint
+}
+
 func extractOpenAIText(r *apiResponse) string {
 	if r == nil {
 		return ""
@@ -1336,6 +1780,13 @@ func intVal(v any) int {
 	default:
 		return 0
 	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func firstOr(items []string, fallback string) string {

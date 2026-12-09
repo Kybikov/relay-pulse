@@ -20,7 +20,7 @@ func TestComputeScoringCapsOnCriticalFraud(t *testing.T) {
 		{ID: "security_hygiene", Category: "security", Name: "Security", Status: StatusPass, Score: 10, MaxScore: 10, Summary: "ok"},
 	}
 
-	cats, score, verdict, flags, _ := computeScoring(checks, 1600, &age)
+	cats, score, verdict, _, flags, _ := computeScoring(checks, 1600, &age)
 	if len(cats) != 4 {
 		t.Fatalf("expected 4 categories, got %d", len(cats))
 	}
@@ -32,6 +32,66 @@ func TestComputeScoringCapsOnCriticalFraud(t *testing.T) {
 	}
 	if len(flags) == 0 {
 		t.Fatalf("expected red flags populated")
+	}
+}
+
+func TestInconclusiveChecksExcludedFromPenalty(t *testing.T) {
+	age := 300
+	checks := []CheckResult{
+		{ID: "domain_rdap", Category: "reputation", Status: StatusPass, Score: 15, MaxScore: 15, ResponseReceived: true},
+		{ID: "infra_headers", Category: "reputation", Status: StatusPass, Score: 10, MaxScore: 10, ResponseReceived: true},
+		{ID: "token_inflation", Category: "billing", Status: StatusPass, Score: 15, MaxScore: 15, ResponseReceived: true},
+		{ID: "sse_stream", Category: "billing", Status: StatusInconclusive, Score: 0, MaxScore: 10, ResponseReceived: false},
+		{ID: "thinking_signature", Category: "authenticity", Status: StatusInconclusive, Score: 0, MaxScore: 15, ResponseReceived: false},
+	}
+	_, score, verdict, incCount, _, _ := computeScoring(checks, 0, &age)
+	if incCount != 2 {
+		t.Fatalf("expected 2 inconclusive, got %d", incCount)
+	}
+	if score != 100 || verdict != VerdictTrusted {
+		t.Fatalf("expected 100 TRUSTED when responded checks pass and rest are inconclusive, got %d %s", score, verdict)
+	}
+}
+
+func TestProtocolMatrixAndToolProbe(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["tools"] != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg_1",
+				"content": []map[string]any{
+					{"type": "tool_use", "id": "toolu_01abc", "name": "get_weather", "input": map[string]string{"city": "Berlin"}},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "msg_1",
+			"content": []map[string]string{{"type": "text", "text": "ok"}},
+		})
+	})
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-1",
+			"choices": []map[string]any{{"message": map[string]string{"content": "ok"}}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := newRelayClientWithOpts(srv.URL, "sk-test", "anthropic", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rMat, sup, _ := probeProtocolMatrix(context.Background(), c, "claude-sonnet-5", []string{"claude-sonnet-5", "gpt-5"})
+	if !sup.Anthropic || !sup.OpenAI || sup.Gemini || rMat.Status != StatusPass {
+		t.Fatalf("unexpected protocol support: %+v status=%s", sup, rMat.Status)
+	}
+	rTool, _ := probeToolAndJSON(context.Background(), c, "claude-sonnet-5")
+	if rTool.Status != StatusPass || !rTool.ResponseReceived {
+		t.Fatalf("expected tool probe pass, got %s (%s)", rTool.Status, rTool.Summary)
 	}
 }
 

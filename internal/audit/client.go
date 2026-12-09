@@ -123,13 +123,15 @@ func newRelayClientWithOpts(rawURL, apiKey, format string, allowPrivate bool) (*
 	path := strings.TrimRight(u.Path, "/")
 	path = strings.TrimSuffix(path, "/messages")
 	path = strings.TrimSuffix(path, "/chat/completions")
+	path = strings.TrimSuffix(path, "/responses")
+	path = strings.TrimSuffix(path, "/v1beta")
 	path = strings.TrimSuffix(path, "/v1")
 
 	root := (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: path}).String()
 	root = strings.TrimRight(root, "/")
 
 	f := strings.ToLower(strings.TrimSpace(format))
-	if f != "anthropic" && f != "openai" {
+	if f != "anthropic" && f != "openai" && f != "gemini" {
 		f = "auto"
 	}
 
@@ -387,6 +389,27 @@ func (c *relayClient) fetchModels(ctx context.Context) ([]string, int, http.Head
 		}
 		for _, item := range parsed.Models {
 			extractItem(item)
+		}
+	}
+	if len(models) == 0 {
+		if gResp, gErr := c.do(ctx, http.MethodGet, c.rootURL+"/v1beta/models", nil, map[string]string{
+			"x-goog-api-key": c.apiKey,
+		}); gErr == nil && gResp != nil && gResp.Status < 400 {
+			var gp struct {
+				Data   []json.RawMessage `json:"data"`
+				Models []json.RawMessage `json:"models"`
+			}
+			if json.Unmarshal(gResp.Body, &gp) == nil {
+				for _, item := range gp.Data {
+					extractItem(item)
+				}
+				for _, item := range gp.Models {
+					extractItem(item)
+				}
+			}
+			if len(models) > 0 {
+				return models, gResp.Status, gResp.Headers, nil
+			}
 		}
 	}
 	return models, resp.Status, resp.Headers, nil

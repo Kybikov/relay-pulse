@@ -175,8 +175,66 @@ func main() {
 			Type:    "done",
 			Step:    len(report.Checks),
 			Total:   len(report.Checks),
+			Model:   report.Model,
 			Message: "Audit complete and saved to reputation DB",
 			Report:  report,
+		})
+	})
+
+	mux.HandleFunc("POST /api/audit/batch/stream", func(w http.ResponseWriter, r *http.Request) {
+		ip := clientIP(r)
+		if !auditLimiter.Allow(ip) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "audit rate limit reached (max 10 per 15 min)"})
+			return
+		}
+		if !auditLimiter.AcquireSlot() {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "server busy with concurrent audits, retry in a few seconds"})
+			return
+		}
+		defer auditLimiter.ReleaseSlot()
+
+		r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+		var req audit.AuditRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		sendSSE := func(ev audit.ProgressEvent) {
+			b, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+		defer cancel()
+
+		reports, err := audit.RunBatch(ctx, req, func(ev audit.ProgressEvent) {
+			if ev.Type == "model_done" && ev.Report != nil {
+				_ = db.Save(*ev.Report)
+			}
+			sendSSE(ev)
+		})
+		if err != nil {
+			sendSSE(audit.ProgressEvent{Type: "error", Error: err.Error(), Message: err.Error()})
+			return
+		}
+		sendSSE(audit.ProgressEvent{
+			Type:       "batch_done",
+			BatchTotal: len(reports),
+			Message:    fmt.Sprintf("Завершено перевірку %d моделей", len(reports)),
+			Reports:    reports,
 		})
 	})
 

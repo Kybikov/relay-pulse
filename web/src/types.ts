@@ -1,5 +1,12 @@
-export type CheckStatus = 'pass' | 'warn' | 'fail' | 'skip' | 'info'
+export type CheckStatus = 'pass' | 'warn' | 'fail' | 'skip' | 'inconclusive' | 'info'
 export type Verdict = 'TRUSTED' | 'CAUTION' | 'HIGH_RISK'
+
+export interface ProtocolSupport {
+  anthropic: boolean
+  openai: boolean
+  responses: boolean
+  gemini: boolean
+}
 
 export interface CheckResult {
   id: string
@@ -8,6 +15,8 @@ export interface CheckResult {
   status: CheckStatus
   score: number
   maxScore: number
+  responseReceived: boolean
+  httpStatus?: number
   summary: string
   evidence?: Record<string, unknown>
   durationMs: number
@@ -32,16 +41,32 @@ export interface AuditReport {
   summary: string
   categoryScores: CategoryScore[]
   checks: CheckResult[]
+  protocolSupport?: ProtocolSupport
   availableModels?: string[]
+  availableModelsCount?: number
   domainAgeDays?: number
   domainCreatedAt?: string
   tokenSurplusMax: number
   medianLatencyMs: number
   latencyCv: number
+  inconclusiveCount?: number
   redFlags: string[]
   estimatedTokensUsed: number
   createdAt: string
   durationMs: number
+}
+
+export interface ModelScoreSummary {
+  model: string
+  latestReportId: string
+  latestScore: number
+  avgScore: number
+  latestVerdict: Verdict
+  checkCount: number
+  maxTokenSurplus: number
+  medianLatencyMs: number
+  inconclusiveCount: number
+  lastCheckedAt: string
 }
 
 export interface ProviderSummary {
@@ -55,6 +80,10 @@ export interface ProviderSummary {
   checkCount: number
   domainAgeDays?: number
   maxTokenSurplus: number
+  protocolSupport?: ProtocolSupport
+  availableModels?: string[]
+  availableModelsCount?: number
+  modelScores?: ModelScoreSummary[]
   topRedFlags?: string[]
   modelsTested?: string[]
   lastCheckedAt: string
@@ -67,11 +96,15 @@ export interface SearchResponse {
 }
 
 export interface ProgressEvent {
-  type: 'start' | 'check' | 'done' | 'error'
+  type: 'start' | 'model_start' | 'check' | 'model_done' | 'done' | 'batch_done' | 'error'
   step: number
   total: number
+  model?: string
+  batchIndex?: number
+  batchTotal?: number
   message: string
   check?: CheckResult
   report?: AuditReport
+  reports?: AuditReport[]
   error?: string
 }
