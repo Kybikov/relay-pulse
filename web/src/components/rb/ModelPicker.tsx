@@ -135,7 +135,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
           <div
             role="listbox"
             aria-label="Вибір моделі"
-            className={cx(rb.menuPopup, 'absolute left-0 top-full z-40 mt-1.5 w-full min-w-[270px]')}
+            className={cx(rb.menuPopup, 'absolute left-0 top-full z-50 mt-1.5 w-full min-w-[270px]')}
           >
             <div className="p-1">
               <div className={cx(rb.inputBox, rb.fieldSm)}>

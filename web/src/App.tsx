@@ -404,7 +404,7 @@ export function App() {
         {tab === 'scanner' ? (
           <>
             {/* Compact Scanner Panel (React Bits Pro PromptInput2 + List1 tokens) */}
-            <section className={rb.panel}>
+            <section className={cx(rb.panel, 'overflow-visible')}>
               <div className={rb.panelHead}>
                 <div className="flex min-w-0 items-center gap-2">
                   <HugeiconsIcon icon={SecurityCheckIcon} size={15} strokeWidth={1.8} className={rb.text2} />
@@ -415,7 +415,7 @@ export function App() {
                 </span>
               </div>
 
-              <form onSubmit={handleRunAudit} className={cx(rb.panelBody, 'p-3 space-y-3')}>
+              <form onSubmit={handleRunAudit} className={cx(rb.panelBody, 'overflow-visible p-3 space-y-3')}>
                 {/* Row 1: Endpoint + API Key */}
                 <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
                   <div className={cx(rb.inputBox, rb.fieldLg)}>
