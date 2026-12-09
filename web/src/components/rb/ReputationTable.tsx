@@ -42,7 +42,8 @@ const VERDICT_FILTERS = [
 ]
 
 const renderVerdictBadge = (v: Verdict, score?: number) => {
-  const txt = score != null ? `${score}/100` : v
+  const isScored = v === 'TRUSTED' || v === 'CAUTION' || v === 'HIGH_RISK'
+  const txt = isScored && score != null ? `${score}/100` : v === 'UNVERIFIED' ? '— / не перевірено' : v
   switch (v) {
     case 'TRUSTED':
       return (
@@ -55,6 +56,12 @@ const renderVerdictBadge = (v: Verdict, score?: number) => {
       return (
         <span className={cx(rb.badge, rb.badgeWarn)}>
           <HugeiconsIcon icon={Alert02Icon} size={12} strokeWidth={2} />
+          {txt}
+        </span>
+      )
+    case 'UNVERIFIED':
+      return (
+        <span className={cx(rb.badge, rb.badgeNeutral)}>
           {txt}
         </span>
       )

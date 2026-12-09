@@ -1,5 +1,11 @@
 export type CheckStatus = 'pass' | 'warn' | 'fail' | 'skip' | 'inconclusive' | 'info'
-export type Verdict = 'TRUSTED' | 'CAUTION' | 'HIGH_RISK'
+export type Verdict =
+  | 'TRUSTED'
+  | 'CAUTION'
+  | 'HIGH_RISK'
+  | 'UNVERIFIED'
+  | 'INVALID_KEY'
+  | 'QUOTA_EXHAUSTED'
 
 export interface ProtocolSupport {
   anthropic: boolean
@@ -37,6 +43,8 @@ export interface AuditReport {
   model: string
   mode: string
   trustScore: number
+  scored?: boolean
+  authStatus?: string
   verdict: Verdict
   summary: string
   categoryScores: CategoryScore[]

@@ -30,11 +30,17 @@ interface ReportViewProps {
 const verdictMeta = (v: Verdict) => {
   switch (v) {
     case 'TRUSTED':
-      return { label: 'TRUSTED', badge: rb.badgeOk, accent: '#10b981' }
+      return { label: 'TRUSTED', badge: rb.badgeOk, accent: '#10b981', scored: true }
     case 'CAUTION':
-      return { label: 'CAUTION', badge: rb.badgeWarn, accent: '#f59e0b' }
+      return { label: 'CAUTION', badge: rb.badgeWarn, accent: '#f59e0b', scored: true }
+    case 'UNVERIFIED':
+      return { label: 'НЕ ПЕРЕВІРЕНО', badge: rb.badgeNeutral, accent: '#71717a', scored: false }
+    case 'INVALID_KEY':
+      return { label: 'НЕДІЙСНИЙ КЛЮЧ', badge: rb.badgeFail, accent: '#ef4444', scored: false }
+    case 'QUOTA_EXHAUSTED':
+      return { label: 'НЕМАЄ КВОТИ', badge: rb.badgeFail, accent: '#ef4444', scored: false }
     default:
-      return { label: 'HIGH RISK', badge: rb.badgeFail, accent: '#ef4444' }
+      return { label: 'HIGH RISK', badge: rb.badgeFail, accent: '#ef4444', scored: true }
   }
 }
 
@@ -177,11 +183,11 @@ export const ReportView: React.FC<ReportViewProps> = ({
                 key={`${report.id}-${theme}`}
                 stats={[
                   {
-                    label: 'Trust Score',
-                    value: report.trustScore,
+                    label: vm.scored ? 'Trust Score' : vm.label,
+                    value: vm.scored ? report.trustScore : 0,
                     min: 0,
                     max: 100,
-                    unit: '/100',
+                    unit: vm.scored ? '/100' : ' —',
                   },
                 ]}
                 variant="gauge"
@@ -195,7 +201,20 @@ export const ReportView: React.FC<ReportViewProps> = ({
             </div>
 
             <div className="min-w-0 flex-1 space-y-2.5">
-              <p className={cx(rb.typeBodySm, rb.text2)}>{report.summary}</p>
+              {!vm.scored ? (
+                <div
+                  className={cx(
+                    'rounded-[var(--rb-r-sm,6px)] border px-3 py-2 text-[13px]/[18px]',
+                    report.verdict === 'UNVERIFIED'
+                      ? 'border-amber-500/30 bg-amber-500/8 text-amber-800 dark:text-amber-200'
+                      : 'border-rose-500/30 bg-rose-500/8 text-rose-800 dark:text-rose-200',
+                  )}
+                >
+                  {report.summary}
+                </div>
+              ) : (
+                <p className={cx(rb.typeBodySm, rb.text2)}>{report.summary}</p>
+              )}
 
               <div className={rb.statGroup}>
                 <div className={rb.statGrid}>

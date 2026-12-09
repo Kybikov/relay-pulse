@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -213,52 +214,88 @@ func rootDomain(host string) string {
 }
 
 func (c *relayClient) do(ctx context.Context, method, fullURL string, payload any, extraHeaders map[string]string) (*apiResponse, error) {
-	var bodyReader io.Reader
+	var bodyBytes []byte
 	if payload != nil {
 		b, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "WaterMelon-RelayPulse/1.0")
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-		req.Header.Set("x-api-key", c.apiKey)
-	}
-	req.Header.Set("anthropic-version", "2023-06-01")
-	for k, v := range extraHeaders {
-		if v == "" {
-			req.Header.Del(k)
-		} else {
-			req.Header.Set(k, v)
-		}
+		bodyBytes = b
 	}
 
-	t0 := time.Now()
-	resp, err := c.httpClient.Do(req)
-	elapsed := time.Since(t0)
-	if err != nil {
-		return nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "WaterMelon-RelayPulse/1.0")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if c.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+c.apiKey)
+			req.Header.Set("x-api-key", c.apiKey)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+		for k, v := range extraHeaders {
+			if v == "" {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
+
+		t0 := time.Now()
+		resp, err := c.httpClient.Do(req)
+		elapsed := time.Since(t0)
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		out := &apiResponse{
+			Status:  resp.StatusCode,
+			Headers: resp.Header,
+			Body:    data,
+			Elapsed: elapsed,
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 && !isQuotaBody(data) {
+			wait := 1200 * time.Millisecond
+			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+				if sec, err := strconv.Atoi(ra); err == nil && sec > 0 {
+					d := time.Duration(sec) * time.Second
+					if d > 2500*time.Millisecond {
+						d = 2500 * time.Millisecond
+					}
+					wait = d
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return out, ctx.Err()
+			case <-time.After(wait):
+				continue
+			}
+		}
+		return out, nil
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	return &apiResponse{
-		Status:  resp.StatusCode,
-		Headers: resp.Header,
-		Body:    data,
-		Elapsed: elapsed,
-	}, nil
+	return nil, fmt.Errorf("request attempts exhausted")
+}
+
+func isQuotaBody(data []byte) bool {
+	s := strings.ToLower(string(data))
+	return strings.Contains(s, "insufficient_quota") ||
+		strings.Contains(s, "insufficient_balance") ||
+		strings.Contains(s, "credit balance") ||
+		strings.Contains(s, "exceeded your current quota") ||
+		strings.Contains(s, "billing_hard_limit")
 }
 
 func (c *relayClient) doStream(ctx context.Context, fullURL string, payload any) (int, http.Header, []sseEvent, time.Duration, time.Duration, error) {

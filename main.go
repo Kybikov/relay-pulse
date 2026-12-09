@@ -167,16 +167,24 @@ func main() {
 			sendSSE(audit.ProgressEvent{Type: "error", Error: err.Error(), Message: err.Error()})
 			return
 		}
-		if err := db.Save(*report); err != nil {
-			sendSSE(audit.ProgressEvent{Type: "error", Error: err.Error(), Message: err.Error()})
-			return
+		if report.Verdict != audit.VerdictInvalidKey && report.Verdict != audit.VerdictQuotaExhausted {
+			if err := db.Save(*report); err != nil {
+				sendSSE(audit.ProgressEvent{Type: "error", Error: err.Error(), Message: err.Error()})
+				return
+			}
+		}
+		doneMsg := "Audit complete and saved to reputation DB"
+		if report.Verdict == audit.VerdictInvalidKey || report.Verdict == audit.VerdictQuotaExhausted {
+			doneMsg = "Перевірку зупинено: ключ недійсний або вичерпано квоту (у довідник не збережено)"
+		} else if report.Verdict == audit.VerdictUnverified {
+			doneMsg = "Перевірку не завершено через 429/таймаут (оцінку не зараховано)"
 		}
 		sendSSE(audit.ProgressEvent{
 			Type:    "done",
 			Step:    len(report.Checks),
 			Total:   len(report.Checks),
 			Model:   report.Model,
-			Message: "Audit complete and saved to reputation DB",
+			Message: doneMsg,
 			Report:  report,
 		})
 	})
@@ -222,7 +230,9 @@ func main() {
 
 		reports, err := audit.RunBatch(ctx, req, func(ev audit.ProgressEvent) {
 			if ev.Type == "model_done" && ev.Report != nil {
-				_ = db.Save(*ev.Report)
+				if ev.Report.Verdict != audit.VerdictInvalidKey && ev.Report.Verdict != audit.VerdictQuotaExhausted {
+					_ = db.Save(*ev.Report)
+				}
 			}
 			sendSSE(ev)
 		})

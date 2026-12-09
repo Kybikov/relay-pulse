@@ -133,9 +133,9 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 	}
 
 	model := strings.TrimSpace(req.Model)
-	totalSteps := 11
+	totalSteps := 12
 	if mode == "deep" {
-		totalSteps = 12
+		totalSteps = 13
 	}
 
 	emit := func(ev ProgressEvent) {
@@ -181,72 +181,134 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 		})
 	}
 
-	// 1. Domain RDAP age & reputation
+	// 1. Auth & Key Preflight (before spending tokens or polluting reputation)
+	authCheck, authState, tokAuth := probeAuthPreflight(ctx, c, model, modelStatus)
+	tokensUsed += tokAuth
+	record(1, authCheck)
+
+	// 2. Domain RDAP age & reputation
 	r1, ageDays, createdStr := probeDomainRDAP(ctx, c)
 	domainAgeDays = ageDays
 	domainCreatedAt = createdStr
-	record(1, r1)
-
-	// 2. Protocol Compatibility Matrix
-	r2, protoSupport, tok2 := probeProtocolMatrix(ctx, c, model, models)
-	tokensUsed += tok2
-	record(2, r2)
+	record(2, r1)
 
 	// 3. Infra, TLS, Headers & CORS
 	r3 := probeInfraHeaders(ctx, c, models, modelStatus, modelHeaders, modelErr)
 	record(3, r3)
 
-	// 4. Token Inflation vs count_tokens / baseline
+	if authState == "invalid_key" || authState == "quota_exhausted" {
+		v := VerdictInvalidKey
+		sum := "Ключ API недійсний або не підходить до цього провайдера — LLM-тести зупинено, у довідник не збережено."
+		if authState == "quota_exhausted" {
+			v = VerdictQuotaExhausted
+			sum = "На ключі вичерпано баланс або квоту — LLM-тести зупинено, у довідник не збережено."
+		}
+		report := &AuditReport{
+			ID:                   newID(),
+			Domain:               c.domain,
+			BaseURL:              c.rootURL,
+			Format:               c.format,
+			Model:                model,
+			Mode:                 mode,
+			TrustScore:           0,
+			Scored:               false,
+			AuthStatus:           authState,
+			Verdict:              v,
+			Summary:              sum,
+			CategoryScores:       []CategoryScore{{Category: "reputation", Label: "Інфраструктура", Score: r1.Score + r3.Score, MaxScore: r1.MaxScore + r3.MaxScore}},
+			Checks:               checks,
+			AvailableModels:      models,
+			AvailableModelsCount: len(models),
+			DomainAgeDays:        domainAgeDays,
+			DomainCreatedAt:      domainCreatedAt,
+			RedFlags:             []string{authCheck.Name + ": " + authCheck.Summary},
+			EstimatedTokensUsed:  tokensUsed,
+			CreatedAt:            time.Now().UTC(),
+			DurationMs:           time.Since(started).Milliseconds(),
+		}
+		emit(ProgressEvent{Type: "done", Step: totalSteps, Total: totalSteps, Model: model, Message: "Зупинено на перевірці ключа", Report: report})
+		return report, nil
+	}
+
+	// 4. Protocol Compatibility Matrix
+	r2, protoSupport, tok2 := probeProtocolMatrix(ctx, c, model, models)
+	tokensUsed += tok2
+	record(4, r2)
+
+	pace := func() {
+		d := 120 * time.Millisecond
+		if authState == "rate_limited" {
+			d = 350 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(d):
+		}
+	}
+
+	// 5. Token Inflation vs count_tokens / baseline
+	pace()
 	r4, surplus, tok4 := probeTokenInflation(ctx, c, model)
 	tokenSurplusMax = surplus
 	tokensUsed += tok4
-	record(4, r4)
+	record(5, r4)
 
-	// 5. Prompt Cache Honesty
+	// 6. Prompt Cache Honesty
+	pace()
 	r5, tok5 := probePromptCache(ctx, c, model)
 	tokensUsed += tok5
-	record(5, r5)
+	record(6, r5)
 
-	// 6. SSE Stream Integrity & Buffering Detection
+	// 7. SSE Stream Integrity & Buffering Detection
+	pace()
 	r6, tok6 := probeSSEStream(ctx, c, model)
 	tokensUsed += tok6
-	record(6, r6)
+	record(7, r6)
 
-	// 7. Thinking / Reasoning & Cryptographic Signature Replay
+	// 8. Thinking / Reasoning & Cryptographic Signature Replay
+	pace()
 	r7, tok7 := probeThinkingSignature(ctx, c, model)
 	tokensUsed += tok7
-	record(7, r7)
+	record(8, r7)
 
-	// 8. Tool Calling & JSON Schema
+	// 9. Tool Calling & JSON Schema
+	pace()
 	r8, tok8 := probeToolAndJSON(ctx, c, model)
 	tokensUsed += tok8
-	record(8, r8)
+	record(9, r8)
 
-	// 9. Behavioral: Temperature Boundary & System Override (Cat Test)
+	// 10. Behavioral: Temperature Boundary & System Override (Cat Test)
+	pace()
 	r9, tok9 := probeBehavioral(ctx, c, model)
 	tokensUsed += tok9
-	record(9, r9)
+	record(10, r9)
 
-	// 10. Latency Variance & Speed Profile
+	// 11. Latency Variance & Speed Profile
+	pace()
 	r10, medMs, cv, tok10 := probeLatency(ctx, c, model)
 	medianLatencyMs = medMs
 	latencyCV = cv
 	tokensUsed += tok10
-	record(10, r10)
+	record(11, r10)
 
-	// 11. Security: Error Leakage & Package Integrity
+	// 12. Security: Error Leakage & Package Integrity
+	pace()
 	r11, tok11 := probeSecurity(ctx, c, model)
 	tokensUsed += tok11
-	record(11, r11)
+	record(12, r11)
 
-	// 12. Deep Mode: Long-Context Needle Recall
+	// 13. Deep Mode: Long-Context Needle Recall
 	if mode == "deep" {
+		pace()
 		r12, tok12 := probeContextDepth(ctx, c, model)
 		tokensUsed += tok12
-		record(12, r12)
+		record(13, r12)
 	}
 
 	catScores, trustScore, verdict, inconclusiveCount, redFlags, summary := computeScoring(checks, tokenSurplusMax, domainAgeDays)
+	if authState == "" {
+		authState = "ok"
+	}
 
 	report := &AuditReport{
 		ID:                   newID(),
@@ -256,6 +318,8 @@ func Run(ctx context.Context, req AuditRequest, onProgress ProgressFunc) (*Audit
 		Model:                model,
 		Mode:                 mode,
 		TrustScore:           trustScore,
+		Scored:               IsScoredVerdict(verdict),
+		AuthStatus:           authState,
 		Verdict:              verdict,
 		Summary:              summary,
 		CategoryScores:       catScores,
@@ -311,6 +375,125 @@ func detectFormat(ctx context.Context, c *relayClient, model string) string {
 		return "anthropic"
 	}
 	return "openai"
+}
+
+func classifyAuthError(status int, body []byte) (string, string) {
+	s := strings.ToLower(string(body))
+	if isQuotaBody(body) || status == http.StatusPaymentRequired {
+		return "quota_exhausted", truncate(strings.TrimSpace(string(body)), 160)
+	}
+	if status == http.StatusUnauthorized ||
+		strings.Contains(s, "invalid_api_key") ||
+		strings.Contains(s, "invalid x-api-key") ||
+		strings.Contains(s, "authentication_error") ||
+		strings.Contains(s, "incorrect api key") ||
+		strings.Contains(s, "invalid token") ||
+		strings.Contains(s, "api key not valid") ||
+		(status == http.StatusForbidden && (strings.Contains(s, "unauthorized") || strings.Contains(s, "forbidden") || strings.Contains(s, "api key"))) {
+		return "invalid_key", truncate(strings.TrimSpace(string(body)), 160)
+	}
+	if status == http.StatusTooManyRequests {
+		return "rate_limited", truncate(strings.TrimSpace(string(body)), 160)
+	}
+	if status >= 500 || status == 0 {
+		return "unreachable", truncate(strings.TrimSpace(string(body)), 160)
+	}
+	return "ok", ""
+}
+
+func probeAuthPreflight(ctx context.Context, c *relayClient, model string, modelStatus int) (CheckResult, string, int) {
+	t0 := time.Now()
+	res := CheckResult{
+		ID:       "auth_preflight",
+		Category: "reputation",
+		Name:     "Перевірка ключа (Preflight)",
+		MaxScore: 0,
+	}
+
+	if strings.TrimSpace(c.apiKey) == "" {
+		res.Status = StatusFail
+		res.Summary = "API-ключ не вказано."
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, "invalid_key", 0
+	}
+
+	if modelStatus == http.StatusUnauthorized {
+		res.Status = StatusFail
+		res.ResponseReceived = true
+		res.HTTPStatus = modelStatus
+		res.Summary = "Ключ відхилено на /v1/models (HTTP 401)."
+		res.DurationMs = time.Since(t0).Milliseconds()
+		return res, "invalid_key", 0
+	}
+
+	var resp *apiResponse
+	var err error
+	tokens := 0
+
+	switch c.format {
+	case "anthropic":
+		resp, err = c.do(ctx, http.MethodPost, c.v1URL+"/messages", map[string]any{
+			"model":      model,
+			"max_tokens": 4,
+			"messages":   []map[string]any{{"role": "user", "content": "ok"}},
+		}, nil)
+		if resp != nil {
+			in, out := extractAnthropicUsage(resp)
+			tokens += in + out
+		}
+	case "gemini":
+		url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.rootURL, model)
+		resp, err = c.do(ctx, http.MethodPost, url, map[string]any{
+			"contents":         []map[string]any{{"parts": []map[string]any{{"text": "ok"}}}},
+			"generationConfig": map[string]any{"maxOutputTokens": 4},
+		}, map[string]string{"x-goog-api-key": c.apiKey})
+	default:
+		resp, err = c.do(ctx, http.MethodPost, c.v1URL+"/chat/completions", map[string]any{
+			"model":      model,
+			"max_tokens": 4,
+			"messages":   []map[string]any{{"role": "user", "content": "ok"}},
+		}, nil)
+		if resp != nil {
+			in, out := extractOpenAIUsage(resp)
+			tokens += in + out
+		}
+	}
+
+	res.DurationMs = time.Since(t0).Milliseconds()
+	if err != nil || resp == nil {
+		res.Status = StatusWarn
+		res.ResponseReceived = false
+		res.Summary = fmt.Sprintf("Не вдалося підключитися до API (%v)", err)
+		return res, "unreachable", tokens
+	}
+
+	res.ResponseReceived = true
+	res.HTTPStatus = resp.Status
+	state, detail := classifyAuthError(resp.Status, resp.Body)
+	res.Evidence = map[string]any{
+		"authState": state,
+		"http":      resp.Status,
+		"detail":    detail,
+	}
+
+	switch state {
+	case "invalid_key":
+		res.Status = StatusFail
+		res.Summary = fmt.Sprintf("Ключ недійсний (HTTP %d) · %s", resp.Status, detail)
+	case "quota_exhausted":
+		res.Status = StatusFail
+		res.Summary = fmt.Sprintf("Вичерпано баланс або квоту (HTTP %d) · %s", resp.Status, detail)
+	case "rate_limited":
+		res.Status = StatusWarn
+		res.Summary = fmt.Sprintf("Провайдер повернув HTTP 429 на старті — вмикаємо паузи та повтори")
+	case "unreachable":
+		res.Status = StatusWarn
+		res.Summary = fmt.Sprintf("Тимчасова помилка апстріму (HTTP %d)", resp.Status)
+	default:
+		res.Status = StatusPass
+		res.Summary = fmt.Sprintf("Ключ дійсний (HTTP %d · %s)", resp.Status, c.format)
+	}
+	return res, state, tokens
 }
 
 func probeDomainRDAP(ctx context.Context, c *relayClient) (CheckResult, *int, string) {
@@ -1580,6 +1763,7 @@ func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]Categ
 	hasCriticalFail := false
 	inconclusiveCount := 0
 	respondedScored := 0
+	llmResponded := 0
 
 	for _, ch := range checks {
 		if ch.Status == StatusInconclusive {
@@ -1591,6 +1775,9 @@ func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]Categ
 		}
 		if ch.MaxScore > 0 {
 			respondedScored++
+			if ch.Category != "reputation" {
+				llmResponded++
+			}
 		}
 		sums[ch.Category] += ch.Score
 		maxes[ch.Category] += ch.MaxScore
@@ -1637,9 +1824,10 @@ func computeScoring(checks []CheckResult, surplusMax int, ageDays *int) ([]Categ
 	verdict := VerdictTrusted
 	summary := "Усі базові перевірки білінгу, стріму й автентичності пройдено."
 	switch {
-	case respondedScored < 3:
-		verdict = VerdictCaution
-		summary = fmt.Sprintf("Недостатньо відповідей (%d тестів не повернули результат) — перевірте ключ або ліміти.", inconclusiveCount)
+	case llmResponded == 0 || inconclusiveCount >= 5 || respondedScored < 3:
+		verdict = VerdictUnverified
+		normalized = 0
+		summary = fmt.Sprintf("Перевірку не завершено: провайдер не відповів на %d тестів (HTTP 429 / таймаут). Оцінку не зараховано — спробуйте іншу модель або повторіть пізніше.", inconclusiveCount)
 	case normalized < 50 || hasCriticalFail:
 		verdict = VerdictHighRisk
 		summary = "Виявлено критичні аномалії у білінгу токенів, SSE-стрімі або підміні моделі."

@@ -18,10 +18,18 @@ const (
 type Verdict string
 
 const (
-	VerdictTrusted  Verdict = "TRUSTED"
-	VerdictCaution  Verdict = "CAUTION"
-	VerdictHighRisk Verdict = "HIGH_RISK"
+	VerdictTrusted        Verdict = "TRUSTED"
+	VerdictCaution        Verdict = "CAUTION"
+	VerdictHighRisk       Verdict = "HIGH_RISK"
+	VerdictUnverified     Verdict = "UNVERIFIED"
+	VerdictInvalidKey     Verdict = "INVALID_KEY"
+	VerdictQuotaExhausted Verdict = "QUOTA_EXHAUSTED"
 )
+
+// IsScoredVerdict reports whether a verdict represents a completed, scored audit.
+func IsScoredVerdict(v Verdict) bool {
+	return v == VerdictTrusted || v == VerdictCaution || v == VerdictHighRisk
+}
 
 // ProtocolSupport records which LLM API endpoints a provider supports.
 type ProtocolSupport struct {
@@ -74,6 +82,8 @@ type AuditReport struct {
 	Model                string          `json:"model"`
 	Mode                 string          `json:"mode"`
 	TrustScore           int             `json:"trustScore"`
+	Scored               bool            `json:"scored"`
+	AuthStatus           string          `json:"authStatus,omitempty"`
 	Verdict              Verdict         `json:"verdict"`
 	Summary              string          `json:"summary"`
 	CategoryScores       []CategoryScore `json:"categoryScores"`

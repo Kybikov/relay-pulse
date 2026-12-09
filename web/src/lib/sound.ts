@@ -81,12 +81,12 @@ export const sfx = {
       tone(340, 0.06, 'sine', 0.02)
     }
   },
-  verdict(verdict: 'TRUSTED' | 'CAUTION' | 'HIGH_RISK') {
+  verdict(verdict: 'TRUSTED' | 'CAUTION' | 'HIGH_RISK' | 'UNVERIFIED' | 'INVALID_KEY' | 'QUOTA_EXHAUSTED') {
     if (verdict === 'TRUSTED') {
       tone(523.25, 0.14, 'sine', 0.04, 0)
       tone(659.25, 0.16, 'sine', 0.04, 0.08)
       tone(783.99, 0.24, 'sine', 0.045, 0.16)
-    } else if (verdict === 'CAUTION') {
+    } else if (verdict === 'CAUTION' || verdict === 'UNVERIFIED') {
       tone(440, 0.14, 'triangle', 0.035, 0)
       tone(523.25, 0.18, 'triangle', 0.035, 0.1)
     } else {

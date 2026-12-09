@@ -154,3 +154,43 @@ func TestSSRFProtectionBlocksInternalTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestPreflightInvalidKeyClassification(t *testing.T) {
+	state, _ := classifyAuthError(401, []byte(`{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`))
+	if state != "invalid_key" {
+		t.Fatalf("expected invalid_key, got %s", state)
+	}
+	state, _ = classifyAuthError(402, []byte(`{"error":{"message":"Insufficient balance"}}`))
+	if state != "quota_exhausted" {
+		t.Fatalf("expected quota_exhausted, got %s", state)
+	}
+	state, _ = classifyAuthError(429, []byte(`{"error":{"message":"Rate limit reached"}}`))
+	if state != "rate_limited" {
+		t.Fatalf("expected rate_limited, got %s", state)
+	}
+}
+
+func TestAllInconclusiveReturnsUnverified(t *testing.T) {
+	checks := []CheckResult{
+		{ID: "domain_rdap", Category: "reputation", Status: StatusWarn, Score: 8, MaxScore: 15, ResponseReceived: true},
+		{ID: "infra_headers", Category: "reputation", Status: StatusWarn, Score: 8, MaxScore: 10, ResponseReceived: true},
+		{ID: "token_inflation", Category: "billing", Status: StatusInconclusive, MaxScore: 15},
+		{ID: "prompt_cache", Category: "billing", Status: StatusInconclusive, MaxScore: 5},
+		{ID: "sse_stream", Category: "billing", Status: StatusInconclusive, MaxScore: 10},
+		{ID: "thinking_signature", Category: "authenticity", Status: StatusInconclusive, MaxScore: 15},
+		{ID: "tool_json", Category: "authenticity", Status: StatusInconclusive, MaxScore: 10},
+		{ID: "behavioral_override", Category: "authenticity", Status: StatusInconclusive, MaxScore: 10},
+		{ID: "latency_variance", Category: "security", Status: StatusInconclusive, MaxScore: 5},
+		{ID: "security_hygiene", Category: "security", Status: StatusInconclusive, MaxScore: 5},
+	}
+	_, score, verdict, inc, _, _ := computeScoring(checks, 0, nil)
+	if verdict != VerdictUnverified {
+		t.Fatalf("expected UNVERIFIED when all LLM checks are inconclusive, got %s", verdict)
+	}
+	if score != 0 {
+		t.Fatalf("expected score 0 for UNVERIFIED, got %d", score)
+	}
+	if inc != 8 {
+		t.Fatalf("expected 8 inconclusive checks, got %d", inc)
+	}
+}

@@ -752,10 +752,12 @@ export function App() {
                           ? rb.badgeOk
                           : r.verdict === 'CAUTION'
                             ? rb.badgeWarn
-                            : rb.badgeFail,
+                            : r.verdict === 'UNVERIFIED'
+                              ? rb.badgeNeutral
+                              : rb.badgeFail,
                       )}
                     >
-                      {r.trustScore}
+                      {r.verdict === 'UNVERIFIED' || r.verdict === 'INVALID_KEY' || r.verdict === 'QUOTA_EXHAUSTED' ? '—' : r.trustScore}
                     </span>
                   </button>
                 ))}

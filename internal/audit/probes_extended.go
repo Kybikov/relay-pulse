@@ -87,9 +87,15 @@ func probeProtocolMatrix(ctx context.Context, c *relayClient, activeModel string
 	if r, err := c.do(ctx, http.MethodGet, c.rootURL+"/v1beta/models", nil, map[string]string{
 		"x-goog-api-key": c.apiKey,
 	}); err == nil && r != nil {
-		statuses["gemini"] = r.Status
-		if r.Status < 400 && strings.Contains(string(r.Body), `"models"`) {
+		isJSON := json.Valid(r.Body) && strings.Contains(string(r.Body), `"models"`)
+		if r.Status < 400 && isJSON {
+			statuses["gemini"] = r.Status
 			sup.Gemini = true
+		} else if r.Status == 200 && !isJSON {
+			// HTML SPA fallback returning 200 is not a Gemini API
+			statuses["gemini"] = 404
+		} else {
+			statuses["gemini"] = r.Status
 		}
 	}
 

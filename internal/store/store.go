@@ -144,10 +144,12 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 	// Build aggregated provider summaries from matched reports (grouped by base host/domain)
 	byDomain := map[string]*audit.ProviderSummary{}
 	scoreSums := map[string]int{}
+	scoreCounts := map[string]int{}
 	seenModels := map[string]map[string]bool{}
 	seenFlags := map[string]map[string]bool{}
 	perModel := map[string]map[string]*audit.ModelScoreSummary{}
 	perModelSums := map[string]map[string]int{}
+	perModelScoreCounts := map[string]map[string]int{}
 
 	for _, r := range matched {
 		key := strings.ToLower(r.Domain)
@@ -182,9 +184,14 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 			seenFlags[key] = map[string]bool{}
 			perModel[key] = map[string]*audit.ModelScoreSummary{}
 			perModelSums[key] = map[string]int{}
+			perModelScoreCounts[key] = map[string]int{}
 		}
 		ps.CheckCount++
-		scoreSums[key] += r.TrustScore
+		isScored := audit.IsScoredVerdict(r.Verdict)
+		if isScored {
+			scoreSums[key] += r.TrustScore
+			scoreCounts[key]++
+		}
 		if r.ProtocolSupport.Anthropic || r.Format == "anthropic" {
 			ps.ProtocolSupport.Anthropic = true
 		}
@@ -203,11 +210,13 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 		}
 		if r.CreatedAt.After(ps.LastCheckedAt) {
 			ps.LastCheckedAt = r.CreatedAt
-			ps.LatestReportID = r.ID
-			ps.LatestModel = r.Model
-			ps.LatestVerdict = r.Verdict
-			ps.LatestScore = r.TrustScore
 			ps.BaseURL = r.BaseURL
+			if isScored || !audit.IsScoredVerdict(ps.LatestVerdict) {
+				ps.LatestReportID = r.ID
+				ps.LatestModel = r.Model
+				ps.LatestVerdict = r.Verdict
+				ps.LatestScore = r.TrustScore
+			}
 		}
 		if r.TokenSurplusMax > ps.MaxTokenSurplus {
 			ps.MaxTokenSurplus = r.TokenSurplusMax
@@ -235,17 +244,22 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 				perModel[key][r.Model] = ms
 			}
 			ms.CheckCount++
-			perModelSums[key][r.Model] += r.TrustScore
+			if isScored {
+				perModelSums[key][r.Model] += r.TrustScore
+				perModelScoreCounts[key][r.Model]++
+			}
 			if r.TokenSurplusMax > ms.MaxTokenSurplus {
 				ms.MaxTokenSurplus = r.TokenSurplusMax
 			}
 			if r.CreatedAt.After(ms.LastCheckedAt) {
 				ms.LastCheckedAt = r.CreatedAt
-				ms.LatestReportID = r.ID
-				ms.LatestScore = r.TrustScore
-				ms.LatestVerdict = r.Verdict
-				ms.MedianLatencyMs = r.MedianLatencyMs
-				ms.InconclusiveCount = r.InconclusiveCount
+				if isScored || !audit.IsScoredVerdict(ms.LatestVerdict) {
+					ms.LatestReportID = r.ID
+					ms.LatestScore = r.TrustScore
+					ms.LatestVerdict = r.Verdict
+					ms.MedianLatencyMs = r.MedianLatencyMs
+					ms.InconclusiveCount = r.InconclusiveCount
+				}
 			}
 		}
 		for _, fl := range r.RedFlags {
@@ -258,10 +272,18 @@ func (s *Store) Search(query, verdict, sortBy string) SearchResult {
 
 	providers := make([]audit.ProviderSummary, 0, len(byDomain))
 	for k, ps := range byDomain {
-		ps.AvgTrustScore = scoreSums[k] / ps.CheckCount
+		if scoreCounts[k] > 0 {
+			ps.AvgTrustScore = scoreSums[k] / scoreCounts[k]
+		} else {
+			ps.AvgTrustScore = 0
+		}
 		msList := make([]audit.ModelScoreSummary, 0, len(perModel[k]))
 		for mName, ms := range perModel[k] {
-			ms.AvgScore = perModelSums[k][mName] / ms.CheckCount
+			if perModelScoreCounts[k][mName] > 0 {
+				ms.AvgScore = perModelSums[k][mName] / perModelScoreCounts[k][mName]
+			} else {
+				ms.AvgScore = 0
+			}
 			msList = append(msList, *ms)
 		}
 		sort.Slice(msList, func(i, j int) bool {
