@@ -13,6 +13,9 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
+        entryFileNames: 'assets/[name]-[hash]-r2.js',
+        chunkFileNames: 'assets/[name]-[hash]-r2.js',
+        assetFileNames: 'assets/[name]-[hash]-r2.[ext]',
         manualChunks: {
           react: ['react', 'react-dom'],
           motion: ['motion'],
