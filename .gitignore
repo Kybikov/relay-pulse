@@ -1,0 +1,6 @@
+relay-checker
+data/
+web/node_modules/
+web/.env*
+*.tmp
+.DS_Store
