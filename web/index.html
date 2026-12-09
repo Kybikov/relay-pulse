@@ -1,11 +1,23 @@
 <!doctype html>
-<html lang="uk" class="dark">
+<html lang="uk">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RelayPulse by WaterMelon · LLM API Forensic Checker & Reputation DB</title>
+    <title>RelayPulse by WaterMelon · LLM API Forensic Checker</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem('relaypulse-theme');
+          const dark = saved
+            ? saved === 'dark'
+            : window.matchMedia('(prefers-color-scheme: dark)').matches;
+          document.documentElement.classList.toggle('dark', dark);
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+        } catch {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#06080d] text-zinc-100 antialiased selection:bg-emerald-500/30">
+  <body class="bg-white text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100 antialiased selection:bg-neutral-900/15 dark:selection:bg-neutral-100/20">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

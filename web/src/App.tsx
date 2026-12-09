@@ -1,21 +1,31 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { HugeiconsIcon } from '@hugeicons/react'
 import {
-  Activity,
-  Cpu,
-  KeyRound,
-  Loader2,
-  Lock,
-  Play,
-  RefreshCw,
-  Shield,
-  Sparkles,
-} from 'lucide-react'
-import CipherReveal from '@/components/react-bits/cipher-reveal'
+  Activity01Icon,
+  Alert02Icon,
+  CancelCircleIcon,
+  CheckmarkCircle02Icon,
+  Clock01Icon,
+  Database02Icon,
+  Globe02Icon,
+  Key01Icon,
+  Moon02Icon,
+  PlayIcon,
+  SecurityCheckIcon,
+  Shield02Icon,
+  Sun02Icon,
+  ViewIcon,
+  ViewOffIcon,
+} from '@hugeicons/core-free-icons'
 import SignalType from '@/components/react-bits/signal-type'
-
-const CircuitFlash = lazy(() => import('@/components/react-bits/circuit-flash'))
-import { Leaderboard } from '@/components/Leaderboard'
-import { ReportDetail } from '@/components/ReportDetail'
+import Pipeline, { type PipelineNode } from '@/components/react-bits/pipeline'
+import AnimatedList, { type AnimatedListHandle } from '@/components/react-bits/animated-list'
+import { ModelPicker } from '@/components/rb/ModelPicker'
+import { ReportView } from '@/components/rb/ReportView'
+import { ReputationTable } from '@/components/rb/ReputationTable'
+import { cx, rb, SPRING } from '@/components/rb/tokens'
 import type {
   AuditReport,
   CheckResult,
@@ -24,12 +34,38 @@ import type {
   SearchResponse,
 } from '@/types'
 
+type NavTab = 'scanner' | 'database'
+type ThemeMode = 'light' | 'dark'
+
+function getInitialTheme(): ThemeMode {
+  if (typeof document !== 'undefined') {
+    return document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+  }
+  return 'dark'
+}
+
+function applyThemeToDom(next: ThemeMode) {
+  const root = document.documentElement
+  root.classList.toggle('dark', next === 'dark')
+  root.style.colorScheme = next
+  try {
+    localStorage.setItem('relaypulse-theme', next)
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function App() {
+  const reduceMotion = useReducedMotion()
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme)
+  const [tab, setTab] = useState<NavTab>('scanner')
+
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [showKey, setShowKey] = useState(false)
   const [model, setModel] = useState('')
   const [availableModels, setAvailableModels] = useState<string[]>([])
+  const [fetchNote, setFetchNote] = useState<string | null>(null)
   const [format, setFormat] = useState<'auto' | 'anthropic' | 'openai'>('auto')
   const [mode, setMode] = useState<'quick' | 'deep'>('quick')
 
@@ -48,6 +84,29 @@ export function App() {
   const [verdictFilter, setVerdictFilter] = useState('ALL')
   const [sortBy, setSortBy] = useState('recent')
 
+  const feedRef = useRef<AnimatedListHandle>(null)
+  const lastAutoFetchedRef = useRef<string>('')
+
+  const toggleThemeWithWave = () => {
+    const next: ThemeMode = theme === 'dark' ? 'light' : 'dark'
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> }
+    }
+
+    if (!doc.startViewTransition || reduceMotion) {
+      applyThemeToDom(next)
+      setTheme(next)
+      return
+    }
+
+    doc.startViewTransition(() => {
+      flushSync(() => {
+        applyThemeToDom(next)
+        setTheme(next)
+      })
+    })
+  }
+
   const loadLeaderboard = useCallback(async () => {
     try {
       const params = new URLSearchParams({ q: query, verdict: verdictFilter, sort: sortBy })
@@ -65,43 +124,70 @@ export function App() {
     loadLeaderboard()
   }, [loadLeaderboard])
 
-  const handleFetchModels = async () => {
-    if (!baseUrl.trim()) {
-      setError('Вкажи Base URL провайдера перед завантаженням моделей.')
-      return
-    }
-    setError(null)
-    setLoadingModels(true)
-    try {
-      const res = await fetch('/api/probe/models', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ baseUrl, apiKey, format }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || 'Не вдалося отримати список моделей')
-      const list: string[] = data.models || []
-      setAvailableModels(list)
-      if (list.length > 0 && !model) {
-        const preferred = list.find((m) => m.includes('sonnet')) || list[0]
-        setModel(preferred)
+  const fetchModels = useCallback(
+    async (silent = false) => {
+      const cleanUrl = baseUrl.trim()
+      if (!cleanUrl) {
+        if (!silent) setError('Вкажіть Base URL провайдера перед завантаженням моделей.')
+        return
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Помилка запиту моделей')
-    } finally {
-      setLoadingModels(false)
-    }
-  }
+      if (!silent) setError(null)
+      setLoadingModels(true)
+      setFetchNote(null)
+      try {
+        const res = await fetch('/api/probe/models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ baseUrl: cleanUrl, apiKey, format }),
+        })
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || 'Не вдалося отримати список моделей')
+        const list: string[] = data.models || []
+        setAvailableModels(list)
+        setFetchNote(
+          list.length > 0
+            ? `Завантажено ${list.length} моделей з /v1/models`
+            : 'Ендпоінт не повернув моделей — введіть назву вручну',
+        )
+        if (list.length > 0 && !model) {
+          const preferred = list.find((m) => m.includes('sonnet')) || list[0]
+          setModel(preferred)
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Помилка запиту моделей'
+        setFetchNote(msg)
+        if (!silent) setError(msg)
+      } finally {
+        setLoadingModels(false)
+      }
+    },
+    [baseUrl, apiKey, format, model],
+  )
+
+  // Auto-fetch models once user enters a valid-looking URL and API key
+  useEffect(() => {
+    const cleanUrl = baseUrl.trim()
+    const cleanKey = apiKey.trim()
+    if (!cleanUrl.includes('.') || cleanKey.length < 8) return
+    const sig = `${cleanUrl}|${cleanKey}|${format}`
+    if (lastAutoFetchedRef.current === sig) return
+    const id = window.setTimeout(() => {
+      lastAutoFetchedRef.current = sig
+      fetchModels(true)
+    }, 650)
+    return () => window.clearTimeout(id)
+  }, [baseUrl, apiKey, format, fetchModels])
 
   const handleRunAudit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!baseUrl.trim() || !apiKey.trim()) {
-      setError('Введи Base URL провайдера та API-ключ.')
+      setError('Введіть Base URL провайдера та API-ключ.')
       return
     }
     setError(null)
     setRunning(true)
     setLiveChecks([])
+    feedRef.current?.clear()
     setProgressStep(0)
     setProgressTotal(mode === 'deep' ? 10 : 9)
     setProgressMsg('Ініціалізація аудиту...')
@@ -129,9 +215,7 @@ export function App() {
         buffer = lines.pop() || ''
 
         for (const chunk of lines) {
-          const dataLine = chunk
-            .split('\n')
-            .find((l) => l.startsWith('data:'))
+          const dataLine = chunk.split('\n').find((l) => l.startsWith('data:'))
           if (!dataLine) continue
           const payload: ProgressEvent = JSON.parse(dataLine.slice(5).trim())
           if (payload.type === 'error') {
@@ -141,7 +225,38 @@ export function App() {
           setProgressTotal(payload.total)
           setProgressMsg(payload.message)
           if (payload.check) {
-            setLiveChecks((prev) => [...prev, payload.check!])
+            const ch = payload.check
+            setLiveChecks((prev) => [...prev, ch])
+            feedRef.current?.push({
+              id: ch.id,
+              title: ch.name,
+              description: ch.summary,
+              time: `${ch.score}/${ch.maxScore}`,
+              icon: (
+                <HugeiconsIcon
+                  icon={
+                    ch.status === 'pass'
+                      ? CheckmarkCircle02Icon
+                      : ch.status === 'warn'
+                        ? Alert02Icon
+                        : ch.status === 'fail'
+                          ? CancelCircleIcon
+                          : Clock01Icon
+                  }
+                  size={18}
+                  strokeWidth={1.8}
+                  className={
+                    ch.status === 'pass'
+                      ? 'text-emerald-500'
+                      : ch.status === 'warn'
+                        ? 'text-amber-500'
+                        : ch.status === 'fail'
+                          ? 'text-rose-500'
+                          : 'text-neutral-400'
+                  }
+                />
+              ),
+            })
           }
           if (payload.type === 'done' && payload.report) {
             setActiveReport(payload.report)
@@ -162,269 +277,346 @@ export function App() {
       if (!res.ok) return
       const rep: AuditReport = await res.json()
       setActiveReport(rep)
+      setTab('scanner')
     } catch {
       // ignore
     }
   }
 
   const handleDeleteReport = async (id: string) => {
-    try {
-      const res = await fetch(`/api/providers/${id}`, { method: 'DELETE' })
-      if (!res.ok) return
-      if (activeReport?.id === id) setActiveReport(null)
-      await loadLeaderboard()
-    } catch {
-      // ignore
-    }
+    const res = await fetch(`/api/providers/${id}`, { method: 'DELETE' })
+    if (!res.ok) return
+    if (activeReport?.id === id) setActiveReport(null)
+    await loadLeaderboard()
   }
 
+  const pipelineNodes = useMemo<PipelineNode[]>(() => {
+    const byCat = (cat: string) => liveChecks.filter((c) => c.category === cat)
+    const fmt = (cat: string, fallback: string) => {
+      const list = byCat(cat)
+      return list.length ? `${list.length} зонд(ів) · ${list[list.length - 1].status}` : fallback
+    }
+    return [
+      { id: 'infra', title: 'Інфра & RDAP', description: 'Домен, TLS, CORS', status: fmt('reputation', 'Очікує'), icon: 'globe' },
+      { id: 'billing', title: 'Токени & SSE', description: 'count_tokens, cache', status: fmt('billing', 'Очікує'), icon: 'bolt' },
+      { id: 'auth', title: 'Справжність', description: 'Thinking, Cat Test', status: fmt('authenticity', 'Очікує'), icon: 'cpu' },
+      { id: 'sec', title: 'Безпека', description: 'Витоки та підміна', status: fmt('security', 'Очікує'), icon: 'shield' },
+    ]
+  }, [liveChecks])
+
+  const navItems: { id: NavTab; label: string; count?: number }[] = [
+    { id: 'scanner', label: 'Сканер' },
+    { id: 'database', label: 'База репутації', count: providers.length },
+  ]
+
   return (
-    <div className="relative min-h-screen w-full overflow-x-hidden bg-[#06080d] text-zinc-100">
-      {/* React Bits Pro WebGL Background (lazy-loaded) */}
-      <div className="pointer-events-none fixed inset-0 z-0 opacity-45">
-        <Suspense fallback={null}>
-          <CircuitFlash
-            colors={['#22d3ee', '#10b981']}
-            backgroundColor="#06080d"
-            shape="rect"
-            cellSize={10}
-            glow={0.45}
-            speed={0.85}
-            interactive={true}
-          />
-        </Suspense>
-      </div>
-
-      {/* Subtle radial vignette for high contrast */}
-      <div className="pointer-events-none fixed inset-0 z-0 bg-[radial-gradient(ellipse_at_top,transparent_15%,#06080d_82%)]" />
-
-      <main className="relative z-10 mx-auto max-w-6xl px-4 py-10 sm:px-6 space-y-8">
-        {/* Hero */}
-        <header className="space-y-4">
-          <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-3 py-1 text-xs font-medium text-cyan-300">
-            <Shield className="h-3.5 w-3.5" />
-            WaterMelon Open Source · Go + React Bits Pro
-          </div>
-
-          <div className="space-y-2">
-            <SignalType
-              text="RELAY PULSE"
-              as="h1"
-              color="#f4f4f5"
-              glowColor="#22d3ee"
-              glow={0.85}
-              className="text-4xl sm:text-5xl font-black tracking-tight"
-            />
-            <div className="text-base sm:text-lg text-zinc-300 max-w-3xl">
-              <CipherReveal
-                text="Автоматичний форензік-чекер LLM API: виявляє накрутку токенів, фейковий thinking, переписування SSE та збирає базу репутації провайдерів."
-                as="p"
-                color="#d4d4d8"
-                scrambleColor="#22d3ee"
-                duration={1100}
-                trigger="mount"
+    <div className={cx(rb.canvas, rb.text1, 'flex min-h-screen w-full flex-col')}>
+      {/* React Bits Pro Navbar1 Top Bar */}
+      <header className={cx(rb.topBar, 'sticky top-0 z-30 w-full')}>
+        <div className="mx-auto flex h-12 max-w-5xl items-center justify-between gap-3 px-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex items-center gap-2">
+              <HugeiconsIcon
+                icon={Shield02Icon}
+                size={18}
+                strokeWidth={1.9}
+                className="shrink-0 text-emerald-600 dark:text-emerald-400"
               />
+              <SignalType
+                text="RELAY PULSE"
+                as="span"
+                color={theme === 'dark' ? '#fafafa' : '#171717'}
+                glowColor="#10b981"
+                glow={0.45}
+                className="text-[15px] font-bold tracking-tight"
+              />
+              <span className={cx(rb.badge, rb.badgeNeutral, 'hidden sm:inline-flex')}>
+                WaterMelon
+              </span>
             </div>
+
+            <div className="hidden h-4 w-px bg-neutral-900/10 sm:block dark:bg-neutral-100/12" />
+
+            <nav role="tablist" aria-label="Навігація" className="flex items-center gap-1">
+              {navItems.map((item) => {
+                const active = tab === item.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setTab(item.id)}
+                    className={rb.lineTab}
+                  >
+                    <span>{item.label}</span>
+                    {typeof item.count === 'number' && (
+                      <span className={cx(rb.badge, rb.badgeNeutral)}>{item.count}</span>
+                    )}
+                    {active && (
+                      <motion.span
+                        layoutId="rp-nav-underline"
+                        transition={reduceMotion ? { duration: 0 } : SPRING}
+                        className="absolute inset-x-1.5 -bottom-[9px] h-0.5 rounded-full bg-neutral-900 dark:bg-neutral-100"
+                      />
+                    )}
+                  </button>
+                )
+              })}
+            </nav>
           </div>
-        </header>
 
-        {/* Audit Form */}
-        <section className="rounded-2xl border border-white/10 bg-zinc-950/80 p-6 backdrop-blur-xl shadow-2xl space-y-5">
-          <form onSubmit={handleRunAudit} className="space-y-4">
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-300">Base URL провайдера</label>
-                <input
-                  type="text"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder="https://api.fableaiapi.com або https://api.openai.com/v1"
-                  className="w-full rounded-xl border border-white/15 bg-black/60 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-cyan-400/70 focus:outline-none font-mono"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="flex items-center justify-between text-xs font-medium text-zinc-300">
-                  <span>API-ключ</span>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400/90">
-                    <Lock className="h-3 w-3" /> Не зберігається в БД
-                  </span>
-                </label>
-                <div className="relative flex">
-                  <KeyRound className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-                  <input
-                    type={showKey ? 'text' : 'password'}
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="sk-ant-... або sk-..."
-                    className="w-full rounded-xl border border-white/15 bg-black/60 pl-10 pr-20 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-cyan-400/70 focus:outline-none font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowKey((s) => !s)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:bg-white/10 cursor-pointer"
-                  >
-                    {showKey ? 'Сховати' : 'Показати'}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-300">Модель (опційно)</label>
-                <div className="flex gap-2">
-                  {availableModels.length > 0 ? (
-                    <select
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      className="w-full rounded-xl border border-white/15 bg-black/60 px-3 py-2.5 text-sm text-white font-mono focus:border-cyan-400/70 focus:outline-none"
-                    >
-                      {availableModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      placeholder="auto (напр. claude-sonnet-5-5)"
-                      className="w-full rounded-xl border border-white/15 bg-black/60 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 font-mono focus:border-cyan-400/70 focus:outline-none"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleFetchModels}
-                    disabled={loadingModels}
-                    title="Завантажити моделі з /v1/models"
-                    className="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10 disabled:opacity-50 transition cursor-pointer"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin' : ''}`} />
-                    Моделі
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-300">Протокол</label>
-                <select
-                  value={format}
-                  onChange={(e) => setFormat(e.target.value as 'auto' | 'anthropic' | 'openai')}
-                  className="w-full rounded-xl border border-white/15 bg-black/60 px-3 py-2.5 text-sm text-white focus:border-cyan-400/70 focus:outline-none"
-                >
-                  <option value="auto">Auto (визначити автоматично)</option>
-                  <option value="anthropic">Anthropic (/v1/messages)</option>
-                  <option value="openai">OpenAI (/v1/chat/completions)</option>
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-300">Глибина аудиту</label>
-                <select
-                  value={mode}
-                  onChange={(e) => setMode(e.target.value as 'quick' | 'deep')}
-                  className="w-full rounded-xl border border-white/15 bg-black/60 px-3 py-2.5 text-sm text-white focus:border-cyan-400/70 focus:outline-none"
-                >
-                  <option value="quick">Quick (~1.5K токенів · 9 зондів)</option>
-                  <option value="deep">Deep (~35K токенів · +тест контексту)</option>
-                </select>
-              </div>
-            </div>
-
-            {error && (
-              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
-                {error}
-              </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {reports[0] && tab === 'scanner' && !activeReport && (
+              <button
+                type="button"
+                onClick={() => handleSelectReport(reports[0].id)}
+                className={cx(rb.chip, 'hidden md:inline-flex')}
+                title="Відкрити останній аудит"
+              >
+                <span className={rb.text3}>Останній:</span>
+                <span className="font-medium">{reports[0].domain}</span>
+                <span className="font-mono font-semibold">{reports[0].trustScore}/100</span>
+              </button>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
-              <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-400">
-                <span className="inline-flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-cyan-400" />
-                  RDAP вік домену · TLS/CORS · count_tokens vs billing · SSE · Thinking Signature · Cat Test
+            <button
+              type="button"
+              onClick={toggleThemeWithWave}
+              aria-label={theme === 'dark' ? 'Увімкнути світлу тему' : 'Увімкнути темну тему'}
+              title={theme === 'dark' ? 'Світла тема (хвильовий перехід)' : 'Темна тема (хвильовий перехід)'}
+              className={cx(rb.secondaryButton, rb.buttonSm, 'gap-1.5')}
+            >
+              <HugeiconsIcon
+                icon={theme === 'dark' ? Sun02Icon : Moon02Icon}
+                size={14}
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">{theme === 'dark' ? 'Світла' : 'Темна'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Compact Workspace */}
+      <main className="mx-auto w-full max-w-5xl flex-1 space-y-4 px-4 py-4">
+        {tab === 'scanner' ? (
+          <>
+            {/* Compact Scanner Panel (React Bits Pro PromptInput2 + List1 tokens) */}
+            <section className={rb.panel}>
+              <div className={rb.panelHead}>
+                <div className="flex min-w-0 items-center gap-2">
+                  <HugeiconsIcon icon={SecurityCheckIcon} size={15} strokeWidth={1.8} className={rb.text2} />
+                  <span className={rb.frameTitle}>Форензік-аудит LLM API</span>
+                </div>
+                <span className={cx(rb.typeLabelSm, rb.text3, 'hidden sm:inline')}>
+                  Ключі не зберігаються в БД · RDAP, Billing, SSE, Thinking, Cat Test
                 </span>
               </div>
 
-              <button
-                type="submit"
-                disabled={running}
-                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-cyan-500/20 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
-              >
-                {running ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Перевіряю ({progressStep}/{progressTotal})...
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-4 w-4 fill-current" />
-                    Запустити аудит
-                  </>
-                )}
-              </button>
-            </div>
-          </form>
+              <form onSubmit={handleRunAudit} className={cx(rb.panelBody, 'p-3 space-y-3')}>
+                {/* Row 1: Endpoint + API Key */}
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  <div className={cx(rb.inputBox, rb.fieldLg)}>
+                    <span data-affix className={rb.inputAffix}>
+                      <HugeiconsIcon icon={Globe02Icon} size={14} strokeWidth={1.8} />
+                    </span>
+                    <input
+                      type="text"
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      placeholder="Base URL (напр. https://api.fableaiapi.com)"
+                      className={cx(rb.inputControl, 'font-mono text-[12px]')}
+                    />
+                  </div>
 
-          {/* Live progress */}
-          {(running || liveChecks.length > 0) && running && (
-            <div className="space-y-3 border-t border-white/10 pt-4">
-              <div className="flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-2 text-cyan-300 font-medium">
-                  <Activity className="h-4 w-4 animate-pulse" />
-                  {progressMsg}
-                </span>
-                <span className="font-mono text-zinc-400">
-                  {progressStep} / {progressTotal}
-                </span>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div
-                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
-                  style={{ width: `${Math.round((progressStep / Math.max(1, progressTotal)) * 100)}%` }}
-                />
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {liveChecks.map((ch) => (
-                  <div
-                    key={ch.id}
-                    className="flex items-center justify-between rounded-lg border border-white/10 bg-black/40 px-3 py-2 text-xs"
-                  >
-                    <span className="truncate text-zinc-200">{ch.name}</span>
-                    <span
-                      className={`ml-2 font-mono uppercase text-[10px] ${
-                        ch.status === 'pass'
-                          ? 'text-emerald-400'
-                          : ch.status === 'warn'
-                            ? 'text-amber-400'
-                            : 'text-rose-400'
-                      }`}
-                    >
-                      {ch.status}
+                  <div className={cx(rb.inputBox, rb.fieldLg)}>
+                    <span data-affix className={rb.inputAffix}>
+                      <HugeiconsIcon icon={Key01Icon} size={14} strokeWidth={1.8} />
+                    </span>
+                    <input
+                      type={showKey ? 'text' : 'password'}
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder="API-ключ (sk-ant-... або sk-...)"
+                      className={cx(rb.inputControl, 'font-mono text-[12px]')}
+                    />
+                    <span data-affix className={rb.inputAffix}>
+                      <button
+                        type="button"
+                        onClick={() => setShowKey((s) => !s)}
+                        aria-label={showKey ? 'Сховати ключ' : 'Показати ключ'}
+                        className={cx(rb.ghostButton, rb.iconButtonSm)}
+                      >
+                        <HugeiconsIcon icon={showKey ? ViewOffIcon : ViewIcon} size={14} strokeWidth={1.8} />
+                      </button>
                     </span>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
+                </div>
 
-        {/* Active Detailed Report */}
-        {activeReport && (
-          <section className="space-y-2">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-cyan-300">
-              <Sparkles className="h-3.5 w-3.5" />
-              Результат аудиту
-            </div>
-            <ReportDetail report={activeReport} onDelete={handleDeleteReport} />
-          </section>
-        )}
+                {/* Row 2: Model Picker + Format + Mode + Run */}
+                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="min-w-0 flex-1">
+                    <ModelPicker
+                      value={model}
+                      models={availableModels}
+                      loading={loadingModels}
+                      fetchNote={fetchNote}
+                      onChange={setModel}
+                      onFetch={() => fetchModels(false)}
+                    />
+                  </div>
 
-        {/* Reputation DB & Leaderboard */}
-        <section>
-          <Leaderboard
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div role="radiogroup" aria-label="Протокол" className={cx(rb.segmentedTrack, 'h-8')}>
+                      {(['auto', 'anthropic', 'openai'] as const).map((fmt) => (
+                        <button
+                          key={fmt}
+                          type="button"
+                          role="radio"
+                          aria-checked={format === fmt}
+                          onClick={() => setFormat(fmt)}
+                          className={rb.segment}
+                        >
+                          {fmt === 'auto' ? 'Auto' : fmt === 'anthropic' ? 'Anthropic' : 'OpenAI'}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div role="radiogroup" aria-label="Режим" className={cx(rb.segmentedTrack, 'h-8')}>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={mode === 'quick'}
+                        onClick={() => setMode('quick')}
+                        className={rb.segment}
+                      >
+                        Quick (~1.5K)
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={mode === 'deep'}
+                        onClick={() => setMode('deep')}
+                        className={rb.segment}
+                      >
+                        Deep (~35K)
+                      </button>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={running}
+                      aria-busy={running}
+                      className={cx(rb.primaryButton, rb.buttonMd)}
+                    >
+                      <HugeiconsIcon
+                        icon={running ? Activity01Icon : PlayIcon}
+                        size={14}
+                        strokeWidth={2}
+                        className={running ? 'animate-pulse' : undefined}
+                      />
+                      <span>
+                        {running ? `Перевірка ${progressStep}/${progressTotal}` : 'Запустити аудит'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {error && (
+                  <div className="rounded-[var(--rb-r-sm,6px)] border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-700 dark:text-rose-300">
+                    {error}
+                  </div>
+                )}
+              </form>
+            </section>
+
+            {/* Live Progress: React Bits Pipeline + AnimatedList */}
+            <AnimatePresence>
+              {running && (
+                <motion.section
+                  initial={reduceMotion ? false : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
+                  className={rb.panel}
+                >
+                  <div className={rb.panelHead}>
+                    <div className="flex items-center gap-2">
+                      <HugeiconsIcon icon={Activity01Icon} size={14} strokeWidth={1.8} className="animate-pulse text-emerald-500" />
+                      <span className={rb.frameTitle}>{progressMsg}</span>
+                    </div>
+                    <span className={cx(rb.badge, rb.badgeNeutral, 'font-mono')}>
+                      {progressStep}/{progressTotal}
+                    </span>
+                  </div>
+
+                  <div className={cx(rb.panelBody, 'p-3 space-y-3')}>
+                    <Pipeline
+                      nodes={pipelineNodes}
+                      edges={[
+                        ['infra', 'billing'],
+                        ['billing', 'auth'],
+                        ['auth', 'sec'],
+                      ]}
+                      direction="auto"
+                      theme={theme}
+                      accentColor="#10b981"
+                      height={110}
+                      grid
+                    />
+
+                    <AnimatedList
+                      ref={feedRef}
+                      items={[]}
+                      interval={0}
+                      height={148}
+                      initialCount={0}
+                      maxItems={6}
+                      theme={theme}
+                      accentColor="#10b981"
+                    />
+                  </div>
+                </motion.section>
+              )}
+            </AnimatePresence>
+
+            {/* Active Audit Report */}
+            {activeReport ? (
+              <ReportView report={activeReport} theme={theme} onDelete={handleDeleteReport} />
+            ) : (
+              !running && (
+                <section className={rb.panel}>
+                  <div className={cx(rb.panelBody, 'mt-1 px-4 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3')}>
+                    <div className="flex items-center gap-3">
+                      <HugeiconsIcon icon={Database02Icon} size={18} strokeWidth={1.8} className={rb.text3} />
+                      <div>
+                        <p className={cx(rb.typeLabel, rb.text1)}>
+                          {providers.length > 0
+                            ? `У базі вже є ${providers.length} перевірений(их) провайдер(ів)`
+                            : 'Готово до першого аудиту'}
+                        </p>
+                        <p className={cx(rb.typeBodySm, rb.text3)}>
+                          Введіть Base URL та API-ключ вище або відкрийте звіт із бази репутації.
+                        </p>
+                      </div>
+                    </div>
+                    {providers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setTab('database')}
+                        className={cx(rb.secondaryButton, rb.buttonSm)}
+                      >
+                        Відкрити базу ({providers.length})
+                      </button>
+                    )}
+                  </div>
+                </section>
+              )
+            )}
+          </>
+        ) : (
+          <ReputationTable
             providers={providers}
             reports={reports}
             query={query}
@@ -436,17 +628,18 @@ export function App() {
             onSelectReport={handleSelectReport}
             selectedReportId={activeReport?.id}
           />
-        </section>
-
-        <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-6 text-xs text-zinc-500">
-          <span>
-            <strong className="text-zinc-300">RelayPulse</strong> by WaterMelon · MIT License
-          </span>
-          <span>
-            API keys are processed in-memory only and never persisted to the reputation database.
-          </span>
-        </footer>
+        )}
       </main>
+
+      {/* Minimal Footer */}
+      <footer className={cx(rb.ruleTop, 'mt-auto py-2.5')}>
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2 px-4 text-[12px]">
+          <span className={rb.text3}>
+            <strong className={rb.text2}>RelayPulse</strong> by WaterMelon · MIT License
+          </span>
+          <span className={rb.text3}>API-ключі обробляються лише в пам’яті та не зберігаються в БД.</span>
+        </div>
+      </footer>
     </div>
   )
 }

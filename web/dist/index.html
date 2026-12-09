@@ -1,15 +1,28 @@
 <!doctype html>
-<html lang="uk" class="dark">
+<html lang="uk">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RelayPulse by WaterMelon · LLM API Forensic Checker & Reputation DB</title>
-    <script type="module" crossorigin src="/assets/index-DAtGweJk.js"></script>
-    <link rel="modulepreload" crossorigin href="/assets/icons-D3F2ILyI.js">
-    <link rel="modulepreload" crossorigin href="/assets/react-BZA4qlWi.js">
-    <link rel="stylesheet" crossorigin href="/assets/index-DtjTBBcs.css">
+    <title>RelayPulse by WaterMelon · LLM API Forensic Checker</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem('relaypulse-theme');
+          const dark = saved
+            ? saved === 'dark'
+            : window.matchMedia('(prefers-color-scheme: dark)').matches;
+          document.documentElement.classList.toggle('dark', dark);
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+        } catch {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-Cs3FOMqQ.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/icons-BhfA3F_J.js">
+    <link rel="modulepreload" crossorigin href="/assets/react-CAr4rolp.js">
+    <link rel="modulepreload" crossorigin href="/assets/motion-BaGUCptE.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-D_iVNmMi.css">
   </head>
-  <body class="bg-[#06080d] text-zinc-100 antialiased selection:bg-emerald-500/30">
+  <body class="bg-white text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100 antialiased selection:bg-neutral-900/15 dark:selection:bg-neutral-100/20">
     <div id="root"></div>
   </body>
 </html>

@@ -351,16 +351,42 @@ func (c *relayClient) fetchModels(ctx context.Context) ([]string, int, http.Head
 		return nil, 0, nil, err
 	}
 	var parsed struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data   []json.RawMessage `json:"data"`
+		Models []json.RawMessage `json:"models"`
 	}
 	var models []string
-	if json.Unmarshal(resp.Body, &parsed) == nil {
-		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
+	seen := map[string]bool{}
+	addModel := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			models = append(models, id)
+		}
+	}
+	extractItem := func(raw json.RawMessage) {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			addModel(s)
+			return
+		}
+		var obj struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			if obj.ID != "" {
+				addModel(obj.ID)
+			} else if obj.Name != "" {
+				addModel(strings.TrimPrefix(obj.Name, "models/"))
 			}
+		}
+	}
+	if json.Unmarshal(resp.Body, &parsed) == nil {
+		for _, item := range parsed.Data {
+			extractItem(item)
+		}
+		for _, item := range parsed.Models {
+			extractItem(item)
 		}
 	}
 	return models, resp.Status, resp.Headers, nil

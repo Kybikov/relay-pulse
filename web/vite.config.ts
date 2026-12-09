@@ -15,8 +15,8 @@ export default defineConfig({
       output: {
         manualChunks: {
           react: ['react', 'react-dom'],
-          three: ['three'],
-          icons: ['lucide-react'],
+          motion: ['motion'],
+          icons: ['@hugeicons/react', '@hugeicons/core-free-icons'],
         },
       },
     },
