@@ -89,7 +89,7 @@ export const ReputationTable: React.FC<ReputationTableProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className={cx(rb.inputBox, rb.fieldSm, 'w-56')}>
+            <div className={cx(rb.inputBox, rb.fieldSm, 'w-44 sm:w-48')}>
               <span data-affix className={rb.inputAffix}>
                 <HugeiconsIcon icon={Search01Icon} size={13} strokeWidth={1.8} />
               </span>

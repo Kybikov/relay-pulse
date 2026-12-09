@@ -145,9 +145,14 @@ export const ReportView: React.FC<ReportViewProps> = ({ report, theme, onDelete 
                   key={report.id}
                   text={report.summary}
                   as="p"
+                  fontSize={14}
+                  fontWeight={450}
+                  letterSpacing="0em"
+                  lineHeight={1.45}
+                  align="left"
                   color={theme === 'dark' ? '#e5e5e5' : '#262626'}
                   scrambleColor={vm.accent}
-                  duration={750}
+                  duration={0.75}
                   trigger="mount"
                 />
               </div>
