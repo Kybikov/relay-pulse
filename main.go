@@ -303,8 +303,17 @@ func main() {
 			return
 		}
 		clean := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
-		if clean == "" || clean == "." {
-			clean = "index.html"
+		if clean == "" || clean == "." || clean == "index.html" {
+			indexBytes, err := fs.ReadFile(distFS, "index.html")
+			if err != nil {
+				http.Error(w, "UI not built", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			w.Header().Set("CDN-Cache-Control", "no-store")
+			_, _ = w.Write(indexBytes)
+			return
 		}
 		if _, err := fs.Stat(distFS, clean); err == nil {
 			if strings.HasPrefix(clean, "assets/") {
@@ -313,12 +322,19 @@ func main() {
 			fileServer.ServeHTTP(w, r)
 			return
 		}
+		if strings.HasPrefix(clean, "assets/") {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		indexBytes, err := fs.ReadFile(distFS, "index.html")
 		if err != nil {
 			http.Error(w, "UI not built", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("CDN-Cache-Control", "no-store")
 		_, _ = w.Write(indexBytes)
 	})
 
@@ -367,13 +383,21 @@ type gzipResponseWriter struct {
 	Writer io.Writer
 }
 
+func (w gzipResponseWriter) WriteHeader(statusCode int) {
+	w.Header().Del("Content-Length")
+	w.Header().Del("Accept-Ranges")
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
 func (w gzipResponseWriter) Write(b []byte) (int, error) {
+	w.Header().Del("Content-Length")
+	w.Header().Del("Accept-Ranges")
 	return w.Writer.Write(b)
 }
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/audit/stream" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if strings.HasSuffix(r.URL.Path, "/stream") || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
 		}
